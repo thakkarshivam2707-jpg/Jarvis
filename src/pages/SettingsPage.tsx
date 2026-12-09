@@ -1,0 +1,451 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Check, RefreshCw, Save, Volume2 } from 'lucide-react';
+import { SettingsMap, VoiceConfig, VoiceLanguageCode } from '../../packages/shared-contracts/src/index';
+import { useJarvis } from '../state/JarvisContext';
+import { AudioDeviceOption, listAudioDevices } from '../voice/voiceController';
+
+export function SettingsPage() {
+  const {
+    settings,
+    voiceConfig,
+    voiceCapabilities,
+    saveSettings,
+    saveVoiceConfig,
+    refreshVoiceCapabilities,
+    speakText,
+  } = useJarvis();
+
+  const [draft, setDraft] = useState<SettingsMap>(settings);
+  const [voiceDraft, setVoiceDraft] = useState<VoiceConfig>(voiceConfig);
+  const [audioDevices, setAudioDevices] = useState<AudioDeviceOption[]>([]);
+  const [browserVoices, setBrowserVoices] = useState<Array<{ name: string; lang: string }>>([]);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  useEffect(() => {
+    setVoiceDraft(voiceConfig);
+  }, [voiceConfig]);
+
+  const probeDevicesAndVoices = useCallback(async () => {
+    const devs = await listAudioDevices();
+    setAudioDevices(devs);
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      setBrowserVoices(
+        window.speechSynthesis.getVoices().map((v) => ({ name: v.name, lang: v.lang }))
+      );
+    }
+    await refreshVoiceCapabilities();
+  }, [refreshVoiceCapabilities]);
+
+  useEffect(() => {
+    void probeDevicesAndVoices();
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices?.addEventListener) return;
+    const onDeviceChange = () => {
+      void probeDevicesAndVoices();
+    };
+    mediaDevices.addEventListener('devicechange', onDeviceChange);
+    return () => {
+      mediaDevices.removeEventListener('devicechange', onDeviceChange);
+    };
+  }, [probeDevicesAndVoices]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await saveSettings({
+        ...draft,
+        preferredLanguage: voiceDraft.selectedLanguage,
+        audioInputDevice: voiceDraft.inputDeviceLabel,
+        audioOutputDevice: voiceDraft.outputDeviceLabel,
+      });
+      await saveVoiceConfig(voiceDraft);
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save settings');
+    }
+  };
+
+  const inputDevices = audioDevices.filter((d) => d.kind === 'audioinput');
+  const outputDevices = audioDevices.filter((d) => d.kind === 'audiooutput');
+
+  return (
+    <form onSubmit={(e) => void handleSubmit(e)} className="space-y-6 max-w-5xl">
+      <section className="rounded-xl border border-white/10 bg-[#0B1221] p-6 space-y-6">
+        <div className="flex items-center justify-between border-b border-white/8 pb-4">
+          <div>
+            <h1 className="font-[Outfit] text-xl font-semibold text-white">Host, Audio & Security Settings</h1>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Persisted configuration stored locally on the host. No credentials or API keys are saved here.
+            </p>
+          </div>
+          <button
+            type="submit"
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-500/20 border border-cyan-400/40 text-cyan-100 hover:bg-cyan-500/30 text-xs font-semibold transition-colors whitespace-nowrap"
+          >
+            {savedNotice ? <Check className="w-4 h-4" /> : <Save className="w-4 h-4" />}
+            {savedNotice ? 'Saved' : 'Save Settings'}
+          </button>
+        </div>
+
+        {error && <p className="text-xs text-rose-400">{error}</p>}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-sm">
+          <label className="space-y-1.5">
+            <span className="text-xs text-slate-300 block">Host Identifier</span>
+            <input
+              type="text"
+              value={draft.hostName}
+              onChange={(e) => setDraft({ ...draft, hostName: e.target.value })}
+              className="w-full px-3 py-2 rounded-lg bg-[#050811] border border-white/15 text-xs text-white font-mono focus:outline-none focus:border-cyan-400"
+            />
+          </label>
+
+          <label className="space-y-1.5">
+            <span className="text-xs text-slate-300 block">Emergency Stop Hotkey</span>
+            <input
+              type="text"
+              value={draft.emergencyStopHotkey}
+              onChange={(e) => setDraft({ ...draft, emergencyStopHotkey: e.target.value })}
+              className="w-full px-3 py-2 rounded-lg bg-[#050811] border border-white/15 text-xs text-white font-mono focus:outline-none focus:border-cyan-400"
+            />
+          </label>
+
+          <label className="space-y-1.5">
+            <span className="text-xs text-slate-300 block">Primary Language Profile (Phase 5)</span>
+            <select
+              value={voiceDraft.selectedLanguage}
+              onChange={(e) =>
+                setVoiceDraft({ ...voiceDraft, selectedLanguage: e.target.value as VoiceLanguageCode })
+              }
+              className="w-full px-3 py-2 rounded-lg bg-[#050811] border border-white/15 text-xs text-white focus:outline-none focus:border-cyan-400"
+            >
+              <option value="en-US">English (en-US)</option>
+              <option value="hi-IN">Hindi (hi-IN)</option>
+              <option value="hi-Latn">Hinglish (hi-Latn)</option>
+              <option value="gu-IN">Gujarati (gu-IN)</option>
+              <option value="mr-IN">Marathi (mr-IN)</option>
+              <option value="pa-IN">Punjabi (pa-IN)</option>
+              <option value="ta-IN">Tamil (ta-IN)</option>
+              <option value="te-IN">Telugu (te-IN)</option>
+              <option value="bn-IN">Bengali (bn-IN)</option>
+              <option value="es-ES">Spanish (es-ES)</option>
+              <option value="fr-FR">French (fr-FR)</option>
+              <option value="de-DE">German (de-DE)</option>
+              <option value="ar-SA">Arabic (ar-SA)</option>
+              <option value="ja-JP">Japanese (ja-JP)</option>
+            </select>
+          </label>
+
+          <label className="space-y-1.5">
+            <span className="text-xs text-slate-300 flex justify-between">
+              <span>Floating HUD Opacity</span>
+              <span className="font-mono tabular-nums text-cyan-300">{Math.round(draft.hudOpacity * 100)}%</span>
+            </span>
+            <input
+              type="range"
+              min={0.6}
+              max={1}
+              step={0.02}
+              value={draft.hudOpacity}
+              onChange={(e) => setDraft({ ...draft, hudOpacity: Number(e.target.value) })}
+              className="w-full accent-cyan-400"
+            />
+          </label>
+        </div>
+
+        <div className="border-t border-white/8 pt-5 space-y-3 text-xs">
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <div className="font-medium text-slate-200">Local-First AI Execution Default</div>
+              <div className="text-slate-400">Prefer local Ollama/llama.cpp models when AI orchestration activates in Phase 6.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.localAiDefault}
+              onChange={(e) => setDraft({ ...draft, localAiDefault: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <div className="font-medium text-slate-200">Require Explicit Consent for Cloud AI</div>
+              <div className="text-slate-400">Block automatic transmission of personal or confidential context to cloud providers.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.cloudAiRequiresExplicitConsent}
+              onChange={(e) => setDraft({ ...draft, cloudAiRequiresExplicitConsent: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <div className="font-medium text-slate-200">Prevent Automatic Camera Activation</div>
+              <div className="text-slate-400">Camera remains off until explicitly enabled by the operator.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.cameraAutoStartBlocked}
+              onChange={(e) => setDraft({ ...draft, cameraAutoStartBlocked: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <div className="font-medium text-slate-200">Minimize to System Tray on Close</div>
+              <div className="text-slate-400">Keep host security gateway and emergency stop active in the Windows tray.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.minimizeToTrayOnClose}
+              onChange={(e) => setDraft({ ...draft, minimizeToTrayOnClose: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+        </div>
+      </section>
+
+      {/* Audio Device & Voice Engine Settings */}
+      <section className="rounded-xl border border-white/10 bg-[#0B1221] p-6 space-y-5">
+        <div className="flex items-center justify-between border-b border-white/8 pb-4">
+          <div>
+            <h2 className="font-[Outfit] text-lg font-medium text-white">Voice & Headset Audio Pipeline</h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Configure headset microphone/speaker routing, wake-word phrase, noise suppression, speaking speed, and barge-in.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => speakText('JARVIS voice output calibrated.', voiceDraft.selectedLanguage)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-xs text-slate-200 whitespace-nowrap"
+            >
+              <Volume2 className="w-3.5 h-3.5 text-cyan-400" />
+              Test Voice
+            </button>
+            <button
+              type="button"
+              onClick={() => void probeDevicesAndVoices()}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-xs text-slate-200 whitespace-nowrap"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Probe Devices
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-xs">
+          <label className="space-y-1.5">
+            <span className="text-slate-300 block">Headset / Microphone Input</span>
+            <select
+              value={voiceDraft.inputDeviceId}
+              onChange={(e) => {
+                const chosen = inputDevices.find((d) => d.deviceId === e.target.value);
+                setVoiceDraft({
+                  ...voiceDraft,
+                  inputDeviceId: e.target.value,
+                  inputDeviceLabel: chosen?.label ?? 'System Default Microphone',
+                });
+              }}
+              className="w-full px-3 py-2 rounded-lg bg-[#050811] border border-white/15 text-white"
+            >
+              <option value="default">System Default Microphone</option>
+              {inputDevices.map((d) => (
+                <option key={d.deviceId} value={d.deviceId}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="space-y-1.5">
+            <span className="text-slate-300 block">Audio Output / Headset Speaker</span>
+            <select
+              value={voiceDraft.outputDeviceId}
+              onChange={(e) => {
+                const chosen = outputDevices.find((d) => d.deviceId === e.target.value);
+                setVoiceDraft({
+                  ...voiceDraft,
+                  outputDeviceId: e.target.value,
+                  outputDeviceLabel: chosen?.label ?? 'System Default Output',
+                });
+              }}
+              className="w-full px-3 py-2 rounded-lg bg-[#050811] border border-white/15 text-white"
+            >
+              <option value="default">System Default Output</option>
+              {outputDevices.map((d) => (
+                <option key={d.deviceId} value={d.deviceId}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="space-y-1.5">
+            <span className="text-slate-300 block">Wake Word Phrase</span>
+            <input
+              type="text"
+              value={voiceDraft.wakeWordPhrase}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, wakeWordPhrase: e.target.value })}
+              className="w-full px-3 py-2 rounded-lg bg-[#050811] border border-white/15 text-white font-mono"
+            />
+          </label>
+
+          <label className="space-y-1.5">
+            <span className="text-slate-300 block">TTS Voice Selection</span>
+            <select
+              value={voiceDraft.preferredVoiceName}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, preferredVoiceName: e.target.value })}
+              className="w-full px-3 py-2 rounded-lg bg-[#050811] border border-white/15 text-white"
+            >
+              <option value="">Auto-Match Selected Language</option>
+              {browserVoices.map((v) => (
+                <option key={`${v.name}-${v.lang}`} value={v.name}>
+                  {v.name} ({v.lang})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="space-y-1.5">
+            <span className="text-slate-300 flex justify-between">
+              <span>Speaking Speed</span>
+              <span className="font-mono tabular-nums text-cyan-300">{voiceDraft.speakingSpeed.toFixed(1)}x</span>
+            </span>
+            <input
+              type="range"
+              min={0.6}
+              max={1.8}
+              step={0.1}
+              value={voiceDraft.speakingSpeed}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, speakingSpeed: Number(e.target.value) })}
+              className="w-full accent-cyan-400"
+            />
+          </label>
+
+          <label className="space-y-1.5">
+            <span className="text-slate-300 flex justify-between">
+              <span>VAD Speech Gate Threshold</span>
+              <span className="font-mono tabular-nums text-cyan-300">{voiceDraft.vadThreshold.toFixed(3)}</span>
+            </span>
+            <input
+              type="range"
+              min={0.004}
+              max={0.12}
+              step={0.002}
+              value={voiceDraft.vadThreshold}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, vadThreshold: Number(e.target.value) })}
+              className="w-full accent-cyan-400"
+            />
+          </label>
+        </div>
+
+        <div className="border-t border-white/8 pt-4 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <label className="flex items-center justify-between gap-3 cursor-pointer">
+            <span className="text-slate-200">Noise Suppression & High-Pass Filter</span>
+            <input
+              type="checkbox"
+              checked={voiceDraft.noiseSuppression}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, noiseSuppression: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 cursor-pointer">
+            <span className="text-slate-200">Barge-In Interruption (Cancel TTS on Speech)</span>
+            <input
+              type="checkbox"
+              checked={voiceDraft.bargeInEnabled}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, bargeInEnabled: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 cursor-pointer">
+            <span className="text-slate-200">Wake-Word Listening Mode Allowed</span>
+            <input
+              type="checkbox"
+              checked={voiceDraft.wakeWordEnabled}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, wakeWordEnabled: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 cursor-pointer">
+            <span className="text-slate-200">Automatic Language Detection</span>
+            <input
+              type="checkbox"
+              checked={voiceDraft.autoDetectLanguage}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, autoDetectLanguage: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+        </div>
+      </section>
+
+      {/* Honest 14-Language Capability Matrix */}
+      <section className="rounded-xl border border-white/10 bg-[#0B1221] p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-white/8 pb-3">
+          <div>
+            <h2 className="font-[Outfit] text-lg font-medium text-white">
+              Verified 14-Language Voice Capability Matrix
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Reports only engines and OS/browser voice packs actually detected at runtime—never claims unsupported speech packs.
+            </p>
+          </div>
+          {voiceCapabilities && (
+            <div className="text-[11px] font-mono text-slate-400">
+              Whisper: {voiceCapabilities.engines.fasterWhisperInstalled ? 'Installed' : 'None'} ·
+              Piper: {voiceCapabilities.engines.piperInstalled ? 'Installed' : 'None'} ·
+              Browser Voices: {voiceCapabilities.engines.browserVoiceCount}
+            </div>
+          )}
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-white/10 text-slate-400">
+                <th className="py-2 pr-4 font-medium">Language</th>
+                <th className="py-2 pr-4 font-medium">Code</th>
+                <th className="py-2 pr-4 font-medium">STT Provider</th>
+                <th className="py-2 pr-4 font-medium">TTS Provider</th>
+                <th className="py-2 font-medium">Wake Word</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/6">
+              {(voiceCapabilities?.languages ?? []).map((lang) => (
+                <tr key={lang.code} className="hover:bg-white/[0.02]">
+                  <td className="py-2 pr-4 text-slate-200 font-medium">
+                    {lang.name} <span className="text-slate-400 font-normal">· {lang.nativeName}</span>
+                  </td>
+                  <td className="py-2 pr-4 font-mono text-cyan-300">{lang.code}</td>
+                  <td className={`py-2 pr-4 font-mono ${lang.sttSupported ? 'text-emerald-400' : 'text-amber-300'}`}>
+                    {lang.sttProvider}
+                  </td>
+                  <td className={`py-2 pr-4 font-mono ${lang.ttsSupported ? 'text-emerald-400' : 'text-amber-300'}`}>
+                    {lang.ttsProvider}
+                  </td>
+                  <td className="py-2 font-mono text-slate-300">
+                    {lang.wakeWordSupported ? 'Local Spotter' : 'Unavailable'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </form>
+  );
+}

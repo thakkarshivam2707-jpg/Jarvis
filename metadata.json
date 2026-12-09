@@ -1,0 +1,6 @@
+{
+  "name": "JARVIS — Desktop Operating Agent",
+  "description": "AI-powered Windows desktop operating agent with local computer vision, gesture control, multilingual voice, screen intelligence, and security-first tool orchestration.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
