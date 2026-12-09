@@ -7,7 +7,12 @@ import {
   AllowedAppInput,
   ApprovalRequest,
   AuditLogEntry,
+  BrowserConfirmationPrompt,
   CameraLifecycleRequest,
+  CompanionAudioRoute,
+  CompanionAudioRouteInput,
+  CompanionPushAlert,
+  DEFAULT_COMPANION_AUDIO_ROUTE,
   DEFAULT_GESTURE_CONFIG,
   DEFAULT_SETTINGS,
   DEFAULT_VISION_CALIBRATION,
@@ -26,6 +31,8 @@ import {
   PermissionPolicy,
   PermissionPolicyInput,
   ProactiveSuggestion,
+  ProfilerSnapshot,
+  ReleaseReadinessChecklist,
   RemoteCommandRequest,
   RemoteGatewayConfig,
   RemoteGatewayStatus,
@@ -37,6 +44,7 @@ import {
   ScreenAnalysisRequest,
   ScreenAnalysisResult,
   ScreenCapabilityMatrix,
+  SecurityAuditReport,
   SettingsMap,
   SystemStatus,
   TerminalJob,
@@ -48,6 +56,7 @@ import {
   VoiceCapabilityMatrix,
   VoiceConfig,
   VoiceDetectResult,
+  VoiceSpeakerProfile,
   WorkflowDefinition,
   WorkflowDefinitionInput,
   WorkflowRun,
@@ -55,6 +64,9 @@ import {
 import { ipcClient } from '../services/ipcClient';
 import {
   LocalVoicePipeline,
+  compareVoiceSignatures,
+  enrollSpeakerVoice,
+  openExternalSearchUrl,
   probeBrowserVoiceCapabilities,
 } from '../voice/voiceController';
 import { LocalGestureEngine } from '../gesture/gestureEngine';
@@ -104,6 +116,20 @@ interface JarvisContextValue {
   cameraFps: number;
   cameraInferenceMs: number;
   lastGestureFeedback: string | null;
+  airCursorPos: { x: number; y: number } | null;
+  workspaceZoom: number;
+  setWorkspaceZoom: React.Dispatch<React.SetStateAction<number>>;
+  lastVoiceMatchScore: number | null;
+  voiceEnrolling: boolean;
+  voiceEnrollProgress: number;
+  pendingBrowserPrompt: BrowserConfirmationPrompt | null;
+  lastSearchUrl: string | null;
+  popoutHudOpen: boolean;
+  openPopoutVoiceHud: () => Promise<boolean>;
+  closePopoutVoiceHud: () => void;
+  enrollMyVoice: () => Promise<VoiceSpeakerProfile>;
+  clearVoiceProfile: () => Promise<void>;
+  confirmBrowserFallback: (decision: 'CONFIRM' | 'CANCEL') => Promise<void>;
   policies: PermissionPolicy[];
   auditLogs: AuditLogEntry[];
   aiPlans: AiPlan[];
@@ -122,6 +148,11 @@ interface JarvisContextValue {
   remoteStatus: RemoteGatewayStatus | null;
   remoteDevices: PairedRemoteDevice[];
   remoteSessions: RemoteSessionRecord[];
+  companionAlerts: CompanionPushAlert[];
+  companionAudioRoute: CompanionAudioRoute;
+  companionSseConnected: boolean;
+  mobileCompanionMode: boolean;
+  setMobileCompanionMode: React.Dispatch<React.SetStateAction<boolean>>;
   loading: boolean;
   error: string | null;
   hudVisible: boolean;
@@ -198,6 +229,20 @@ interface JarvisContextValue {
   revokeRemoteSession: (id: string) => Promise<void>;
   runRemoteGatewayCommand: (token: string, cmd: RemoteCommandRequest) => Promise<Record<string, unknown>>;
   refreshRemoteState: () => Promise<void>;
+  acknowledgeCompanionAlert: (id: string, remoteToken?: string) => Promise<CompanionPushAlert>;
+  saveCompanionAudioRoute: (input: CompanionAudioRouteInput, remoteToken?: string) => Promise<CompanionAudioRoute>;
+  profilerSnapshot: ProfilerSnapshot | null;
+  securityReport: SecurityAuditReport | null;
+  releaseReadiness: ReleaseReadinessChecklist | null;
+  refreshProfiler: () => Promise<ProfilerSnapshot>;
+  runSecurityAudit: () => Promise<SecurityAuditReport>;
+  createSystemBackup: () => Promise<{
+    backupFile: string;
+    bytes: number;
+    sha256: string;
+    createdAt: string;
+  }>;
+  refreshReleaseReadiness: () => Promise<ReleaseReadinessChecklist>;
 }
 
 const JarvisContext = createContext<JarvisContextValue | null>(null);
@@ -241,6 +286,18 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   const [cameraFps, setCameraFps] = useState<number>(0);
   const [cameraInferenceMs, setCameraInferenceMs] = useState<number>(0);
   const [lastGestureFeedback, setLastGestureFeedback] = useState<string | null>(null);
+  const [airCursorPos, setAirCursorPos] = useState<{ x: number; y: number } | null>(null);
+  const [workspaceZoom, setWorkspaceZoom] = useState<number>(1);
+  const [lastVoiceMatchScore, setLastVoiceMatchScore] = useState<number | null>(null);
+  const [voiceEnrolling, setVoiceEnrolling] = useState<boolean>(false);
+  const [voiceEnrollProgress, setVoiceEnrollProgress] = useState<number>(0);
+  const [pendingBrowserPrompt, setPendingBrowserPrompt] =
+    useState<BrowserConfirmationPrompt | null>(null);
+  const [lastSearchUrl, setLastSearchUrl] = useState<string | null>(null);
+  const [popoutHudOpen, setPopoutHudOpen] = useState<boolean>(false);
+  const awakeUntilMsRef = useRef<number>(0);
+  const pipWindowRef = useRef<Window | null>(null);
+  const autoWakeAttemptedRef = useRef<boolean>(false);
 
   const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
@@ -250,6 +307,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   const lastGestureDispatchMsRef = useRef<number>(0);
   const lastWindowCycleIdxRef = useRef<number>(0);
   const lastTabSwitchMsRef = useRef<number>(0);
+  const lastAirCursorUpdateMsRef = useRef<number>(0);
   const [policies, setPolicies] = useState<PermissionPolicy[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [aiPlans, setAiPlans] = useState<AiPlan[]>([]);
@@ -268,11 +326,23 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   const [remoteStatus, setRemoteStatus] = useState<RemoteGatewayStatus | null>(null);
   const [remoteDevices, setRemoteDevices] = useState<PairedRemoteDevice[]>([]);
   const [remoteSessions, setRemoteSessions] = useState<RemoteSessionRecord[]>([]);
+  const [companionAlerts, setCompanionAlerts] = useState<CompanionPushAlert[]>([]);
+  const [companionAudioRoute, setCompanionAudioRoute] = useState<CompanionAudioRoute>(
+    DEFAULT_COMPANION_AUDIO_ROUTE
+  );
+  const [companionSseConnected, setCompanionSseConnected] = useState<boolean>(false);
+  const [mobileCompanionMode, setMobileCompanionMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('companion') === '1';
+  });
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [hudVisible, setHudVisible] = useState<boolean>(false);
   const [minimizedToTray, setMinimizedToTray] = useState<boolean>(false);
   const [windowMaximized, setWindowMaximized] = useState<boolean>(true);
+  const [profilerSnapshot, setProfilerSnapshot] = useState<ProfilerSnapshot | null>(null);
+  const [securityReport, setSecurityReport] = useState<SecurityAuditReport | null>(null);
+  const [releaseReadiness, setReleaseReadiness] = useState<ReleaseReadinessChecklist | null>(null);
 
   const refreshVoiceCapabilities = useCallback(async () => {
     try {
@@ -316,6 +386,10 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         nextRemoteStatus,
         nextRemoteDevices,
         nextRemoteSessions,
+        nextCompanionAlerts,
+        nextCompanionAudioRoute,
+        nextProfiler,
+        nextReadiness,
       ] = await Promise.all([
         ipcClient.getStatus(),
         ipcClient.getSettings(),
@@ -342,6 +416,10 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         ipcClient.getRemoteStatus().catch(() => null),
         ipcClient.listRemoteDevices().catch(() => []),
         ipcClient.listRemoteSessions().catch(() => []),
+        ipcClient.listCompanionAlerts().catch(() => []),
+        ipcClient.getCompanionAudioRoute().catch(() => DEFAULT_COMPANION_AUDIO_ROUTE),
+        ipcClient.getProfilerSnapshot().catch(() => null),
+        ipcClient.getReleaseReadiness().catch(() => null),
       ]);
       setStatus(nextStatus);
       setSettings(nextSettings);
@@ -377,6 +455,10 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       if (nextRemoteStatus) setRemoteStatus(nextRemoteStatus);
       setRemoteDevices(nextRemoteDevices);
       setRemoteSessions(nextRemoteSessions);
+      setCompanionAlerts(nextCompanionAlerts);
+      setCompanionAudioRoute(nextCompanionAudioRoute);
+      if (nextProfiler) setProfilerSnapshot(nextProfiler);
+      if (nextReadiness) setReleaseReadiness(nextReadiness);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reach local JARVIS host');
@@ -386,10 +468,45 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    let stopSse: (() => void) | null = null;
     void (async () => {
       try {
         await ipcClient.handshake();
         await refreshAll();
+        stopSse = ipcClient.streamCompanionEvents(
+          (evt) => {
+            if (evt.type === 'connected') {
+              setCompanionSseConnected(true);
+              return;
+            }
+            if (evt.type === 'audio.route_changed') {
+              void ipcClient
+                .getCompanionAudioRoute()
+                .then(setCompanionAudioRoute)
+                .catch(() => undefined);
+              return;
+            }
+            if (
+              evt.type === 'approval.created' ||
+              evt.type === 'approval.updated' ||
+              evt.type === 'emergency.stop' ||
+              evt.type === 'emergency.reset' ||
+              evt.type === 'session.revoked' ||
+              evt.type === 'device.revoked'
+            ) {
+              void Promise.all([
+                ipcClient.getStatus().then(setStatus).catch(() => undefined),
+                ipcClient.listApprovals().then(setApprovals).catch(() => undefined),
+                ipcClient.listCompanionAlerts().then(setCompanionAlerts).catch(() => undefined),
+                ipcClient.getRemoteStatus().then(setRemoteStatus).catch(() => undefined),
+                ipcClient.listRemoteDevices().then(setRemoteDevices).catch(() => undefined),
+                ipcClient.listRemoteSessions().then(setRemoteSessions).catch(() => undefined),
+              ]);
+            }
+          },
+          undefined,
+          () => setCompanionSseConnected(false)
+        );
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Handshake failed');
         setLoading(false);
@@ -407,6 +524,8 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       void ipcClient.getStatus().then(setStatus).catch(() => undefined);
     }, 6000);
     return () => {
+      stopSse?.();
+      setCompanionSseConnected(false);
       clearInterval(interval);
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.removeEventListener?.('voiceschanged', onVoicesChanged);
@@ -446,6 +565,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     setCameraFps(0);
     setCameraInferenceMs(0);
     setCameraRunning(false);
+    setAirCursorPos(null);
   }, []);
 
   const triggerEmergencyStop = useCallback(
@@ -749,15 +869,135 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
 
   const lastFinalVoiceRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
 
+  const applyVoiceTurnResponse = useCallback(
+    async (
+      res: Awaited<ReturnType<typeof ipcClient.respondToVoiceCommand>>,
+      speakReply: boolean
+    ) => {
+      setVoiceDetection(res.detection);
+      setVoiceReply(res.replyText);
+      setPendingBrowserPrompt(res.confirmationPrompt ?? null);
+      if (res.clientOpenUrl) {
+        setLastSearchUrl(res.clientOpenUrl);
+        openExternalSearchUrl(res.clientOpenUrl);
+      }
+
+      if (
+        res.detection.wakeWordDetected ||
+        res.wakeTriggered ||
+        res.actionTaken === 'WAKE_ACK' ||
+        res.actionTaken === 'CONFIRM_REQUIRED'
+      ) {
+        awakeUntilMsRef.current = Date.now() + 22_000;
+        if (voiceConfig.wakePopoutOnDetect) {
+          setMinimizedToTray(false);
+          setHudVisible(true);
+          if (typeof window !== 'undefined') {
+            try {
+              window.focus();
+            } catch {
+              // ignore iframe focus block
+            }
+          }
+          if (
+            typeof document !== 'undefined' &&
+            document.hidden &&
+            typeof Notification !== 'undefined' &&
+            Notification.permission === 'granted'
+          ) {
+            try {
+              new Notification('JARVIS Awake', { body: res.replyText });
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      if (res.navigateTo) {
+        setActivePage(res.navigateTo);
+      }
+
+      const [nextStatus, nextAiState, nextApprovals, nextDesktop, nextAudit] = await Promise.all([
+        ipcClient.getStatus().catch(() => null),
+        ipcClient.getAiState().catch(() => null),
+        ipcClient.listApprovals().catch(() => null),
+        ipcClient.getDesktopState().catch(() => null),
+        ipcClient.queryAudit().catch(() => null),
+      ]);
+      if (nextStatus) setStatus(nextStatus);
+      if (nextAiState) {
+        setAiPlans(nextAiState.plans);
+        setAiMessages(nextAiState.messages);
+      }
+      if (nextApprovals) setApprovals(nextApprovals);
+      if (nextDesktop) setDesktopState(nextDesktop);
+      if (nextAudit) setAuditLogs(nextAudit);
+
+      if (speakReply && res.actionTaken !== 'WAKE_WORD_IGNORED' && res.replyText) {
+        voicePipelineRef.current.speak(
+          res.replyText,
+          voiceConfig,
+          res.spokenLanguage,
+          setVoiceSpeaking,
+          {
+            audioBase64: res.audioBase64,
+            audioMimeType: res.audioMimeType,
+          }
+        );
+      }
+    },
+    [voiceConfig]
+  );
+
   const handleVoiceTurn = useCallback(
     async (
       text: string,
-      opts: { mode?: 'WAKE_WORD' | 'PUSH_TO_TALK'; speakReply?: boolean } = {}
+      opts: {
+        mode?: 'WAKE_WORD' | 'PUSH_TO_TALK';
+        speakReply?: boolean;
+        skipSpeakerCheck?: boolean;
+      } = {}
     ): Promise<VoiceDetectResult> => {
       setVoiceError(null);
       setVoiceTranscript(text);
       setVoiceProcessing(true);
       try {
+        const now = Date.now();
+        const isFollowUpWindow = now <= awakeUntilMsRef.current;
+        const requestedMode = opts.mode ?? activeVoiceModeRef.current;
+
+        // Enforce acoustic voiceprint verification in hands-free wake mode when enrolled
+        if (
+          requestedMode === 'WAKE_WORD' &&
+          !opts.skipSpeakerCheck &&
+          voiceConfig.requireSpeakerMatch &&
+          voiceConfig.speakerProfile
+        ) {
+          const liveSig = voicePipelineRef.current.getRecentAcousticSignature();
+          if (liveSig) {
+            const matchScore = compareVoiceSignatures(liveSig, voiceConfig.speakerProfile);
+            setLastVoiceMatchScore(matchScore);
+            if (matchScore < voiceConfig.speakerProfile.similarityThreshold) {
+              const msg = `Voiceprint mismatch (${Math.round(matchScore * 100)}% < ${Math.round(
+                voiceConfig.speakerProfile.similarityThreshold * 100
+              )}%). Ignoring speaker.`;
+              setVoiceNotice(msg);
+              return {
+                language: voiceConfig.selectedLanguage,
+                languageName: voiceConfig.selectedLanguage,
+                script: 'Latin',
+                confidence: matchScore,
+                wakeWordDetected: false,
+                commandText: text,
+              };
+            }
+          }
+        }
+
+        const effectiveMode: 'WAKE_WORD' | 'PUSH_TO_TALK' =
+          requestedMode === 'WAKE_WORD' && isFollowUpWindow ? 'PUSH_TO_TALK' : requestedMode;
+
         const hasBrowserVoices =
           typeof window !== 'undefined' &&
           'speechSynthesis' in window &&
@@ -765,46 +1005,11 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         const shouldSpeak = opts.speakReply ?? true;
         const res = await ipcClient.respondToVoiceCommand({
           text,
-          mode: opts.mode ?? activeVoiceModeRef.current,
+          mode: effectiveMode,
           speakAudio: shouldSpeak && !hasBrowserVoices,
         });
 
-        setVoiceDetection(res.detection);
-        setVoiceReply(res.replyText);
-
-        if (res.navigateTo) {
-          setActivePage(res.navigateTo);
-        }
-
-        const [nextStatus, nextAiState, nextApprovals, nextDesktop, nextAudit] = await Promise.all([
-          ipcClient.getStatus().catch(() => null),
-          ipcClient.getAiState().catch(() => null),
-          ipcClient.listApprovals().catch(() => null),
-          ipcClient.getDesktopState().catch(() => null),
-          ipcClient.queryAudit().catch(() => null),
-        ]);
-        if (nextStatus) setStatus(nextStatus);
-        if (nextAiState) {
-          setAiPlans(nextAiState.plans);
-          setAiMessages(nextAiState.messages);
-        }
-        if (nextApprovals) setApprovals(nextApprovals);
-        if (nextDesktop) setDesktopState(nextDesktop);
-        if (nextAudit) setAuditLogs(nextAudit);
-
-        if (shouldSpeak && res.actionTaken !== 'WAKE_WORD_IGNORED' && res.replyText) {
-          voicePipelineRef.current.speak(
-            res.replyText,
-            voiceConfig,
-            res.spokenLanguage,
-            setVoiceSpeaking,
-            {
-              audioBase64: res.audioBase64,
-              audioMimeType: res.audioMimeType,
-            }
-          );
-        }
-
+        await applyVoiceTurnResponse(res, shouldSpeak);
         return res.detection;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to process voice command.';
@@ -814,12 +1019,27 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         setVoiceProcessing(false);
       }
     },
-    [voiceConfig]
+    [applyVoiceTurnResponse, voiceConfig]
+  );
+
+  const confirmBrowserFallback = useCallback(
+    async (decision: 'CONFIRM' | 'CANCEL') => {
+      setVoiceProcessing(true);
+      try {
+        const res = await ipcClient.confirmVoiceBrowserFallback({ decision, speakAudio: false });
+        await applyVoiceTurnResponse(res, true);
+      } catch (err) {
+        setVoiceError(err instanceof Error ? err.message : 'Confirmation failed.');
+      } finally {
+        setVoiceProcessing(false);
+      }
+    },
+    [applyVoiceTurnResponse]
   );
 
   const analyzeVoiceTranscript = useCallback(
     async (text: string, speakReply = true) => {
-      return handleVoiceTurn(text, { mode: 'PUSH_TO_TALK', speakReply });
+      return handleVoiceTurn(text, { mode: 'PUSH_TO_TALK', speakReply, skipSpeakerCheck: true });
     },
     [handleVoiceTurn]
   );
@@ -847,6 +1067,13 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       if (voiceConfig.bargeInEnabled) {
         voicePipelineRef.current.stopSpeaking();
         setVoiceSpeaking(false);
+      }
+      if (
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'default' &&
+        voiceConfig.wakePopoutOnDetect
+      ) {
+        void Notification.requestPermission().catch(() => undefined);
       }
       try {
         const deviceLabel = await voicePipelineRef.current.start(voiceConfig, mode, {
@@ -918,6 +1145,275 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     },
     [handleVoiceTurn, status?.emergencyStopActive, voiceConfig]
   );
+
+  const enrollMyVoice = useCallback(async () => {
+    setVoiceError(null);
+    setVoiceEnrolling(true);
+    setVoiceEnrollProgress(0);
+    const wasMicActive = Boolean(status?.micActive);
+    if (wasMicActive) {
+      await stopVoiceCapture();
+    }
+    const samplePhrase = `Hey ${voiceConfig.wakeWordPhrase || 'Jarvis'}, I am your operator`;
+    try {
+      const profile = await enrollSpeakerVoice({
+        inputDeviceId: voiceConfig.inputDeviceId,
+        samplePhrase,
+        vadThreshold: voiceConfig.vadThreshold,
+        durationMs: 3200,
+        onProgress: (pct, rms) => {
+          setVoiceEnrollProgress(pct);
+          setVoiceRms(Number(rms.toFixed(4)));
+          setVoiceVadActive(rms >= voiceConfig.vadThreshold);
+        },
+      });
+      const updatedConfig: VoiceConfig = {
+        ...voiceConfig,
+        wakeWordEnabled: true,
+        autoStartWakeListening: true,
+        requireSpeakerMatch: true,
+        speakerProfile: profile,
+      };
+      await saveVoiceConfig(updatedConfig);
+      setVoiceNotice(
+        `Voiceprint saved (${profile.pitchHz} Hz). Hands-free wake-word listening enabled automatically.`
+      );
+      await startVoiceCapture('WAKE_WORD').catch(() => undefined);
+      return profile;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Voice enrollment failed.';
+      setVoiceError(msg);
+      throw err;
+    } finally {
+      setVoiceEnrolling(false);
+      setVoiceEnrollProgress(0);
+    }
+  }, [saveVoiceConfig, startVoiceCapture, status?.micActive, stopVoiceCapture, voiceConfig]);
+
+  const clearVoiceProfile = useCallback(async () => {
+    await saveVoiceConfig({
+      ...voiceConfig,
+      requireSpeakerMatch: false,
+      speakerProfile: null,
+    });
+    setLastVoiceMatchScore(null);
+    setVoiceNotice('Stored voiceprint cleared.');
+  }, [saveVoiceConfig, voiceConfig]);
+
+  // Hands-free Auto-Start Wake Listening when voice profile or autoStartWakeListening is active
+  useEffect(() => {
+    if (loading || !status) return;
+    if (
+      status.emergencyStopActive ||
+      status.micActive ||
+      !voiceConfig.wakeWordEnabled ||
+      !voiceConfig.autoStartWakeListening ||
+      voiceEnrolling
+    ) {
+      return;
+    }
+    if (!autoWakeAttemptedRef.current) {
+      autoWakeAttemptedRef.current = true;
+      void startVoiceCapture('WAKE_WORD').then((ok) => {
+        if (!ok) {
+          setVoiceError(null);
+          setVoiceNotice(
+            'Click anywhere once to activate hands-free wake-word listening ("' +
+              voiceConfig.wakeWordPhrase +
+              '").'
+          );
+          const armOnGesture = () => {
+            window.removeEventListener('pointerdown', armOnGesture);
+            window.removeEventListener('keydown', armOnGesture);
+            void startVoiceCapture('WAKE_WORD').catch(() => undefined);
+          };
+          window.addEventListener('pointerdown', armOnGesture, { once: true });
+          window.addEventListener('keydown', armOnGesture, { once: true });
+        }
+      });
+    }
+  }, [loading, startVoiceCapture, status, voiceConfig, voiceEnrolling]);
+
+  const closePopoutVoiceHud = useCallback(() => {
+    if (pipWindowRef.current && !pipWindowRef.current.closed) {
+      pipWindowRef.current.close();
+    }
+    pipWindowRef.current = null;
+    setPopoutHudOpen(false);
+  }, []);
+
+  const openPopoutVoiceHud = useCallback(async () => {
+    const docPip = (
+      window as unknown as {
+        documentPictureInPicture?: {
+          requestWindow: (opts: { width: number; height: number }) => Promise<Window>;
+        };
+      }
+    ).documentPictureInPicture;
+
+    if (!docPip) {
+      setHudVisible(true);
+      setVoiceNotice(
+        'Opened in-app Floating HUD (always-on-top browser Picture-in-Picture requires top-level Chromium/Edge or Windows Desktop host).'
+      );
+      return false;
+    }
+
+    try {
+      if (pipWindowRef.current && !pipWindowRef.current.closed) {
+        pipWindowRef.current.focus();
+        setPopoutHudOpen(true);
+        return true;
+      }
+      const pipWin = await docPip.requestWindow({ width: 380, height: 265 });
+      pipWindowRef.current = pipWin;
+      pipWin.document.title = 'JARVIS Voice HUD';
+      pipWin.document.body.style.cssText =
+        'margin:0;padding:12px;background:#050811;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;';
+      pipWin.document.body.innerHTML = `<div id="jarvis-pip-root" style="display:flex;flex-direction:column;gap:8px;"></div>`;
+      pipWin.addEventListener('pagehide', () => {
+        pipWindowRef.current = null;
+        setPopoutHudOpen(false);
+      });
+      setPopoutHudOpen(true);
+      return true;
+    } catch {
+      setHudVisible(true);
+      setVoiceNotice(
+        'Opened in-app Floating HUD (pop-out Picture-in-Picture is blocked inside embedded preview iframes).'
+      );
+      return false;
+    }
+  }, []);
+
+  // Keep OS-wide Document Picture-in-Picture Voice HUD synchronized live
+  useEffect(() => {
+    const pipWin = pipWindowRef.current;
+    if (!popoutHudOpen || !pipWin || pipWin.closed) return;
+    const root = pipWin.document.getElementById('jarvis-pip-root');
+    if (!root) return;
+
+    root.replaceChildren();
+    const doc = pipWin.document;
+
+    const header = doc.createElement('div');
+    header.style.cssText =
+      'display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(255,255,255,0.1);padding-bottom:6px;';
+    const title = doc.createElement('strong');
+    title.textContent = 'JARVIS VOICE HUD';
+    title.style.cssText = 'font-size:12px;letter-spacing:0.06em;color:#67e8f9;';
+    const badge = doc.createElement('span');
+    badge.textContent = status?.emergencyStopActive
+      ? 'STOPPED'
+      : voiceProcessing
+        ? 'Thinking'
+        : status?.micActive
+          ? voiceVadActive
+            ? 'Speech Active'
+            : 'Listening'
+          : 'Mic Off';
+    badge.style.cssText = 'font-size:11px;font-family:monospace;color:#a5f3fc;';
+    header.append(title, badge);
+    root.appendChild(header);
+
+    const meterWrap = doc.createElement('div');
+    meterWrap.style.cssText =
+      'height:7px;background:#0b1221;border-radius:4px;overflow:hidden;border:1px solid rgba(255,255,255,0.1);';
+    const meterFill = doc.createElement('div');
+    meterFill.style.cssText = `height:100%;width:${Math.min(100, Math.round(voiceRms * 500))}%;background:${voiceVadActive ? '#22d3ee' : '#3b82f6'};transition:width 80ms;`;
+    meterWrap.appendChild(meterFill);
+    root.appendChild(meterWrap);
+
+    if (voiceConfig.speakerProfile) {
+      const sp = doc.createElement('div');
+      sp.style.cssText = 'font-size:11px;color:#6ee7b7;font-family:monospace;';
+      sp.textContent =
+        lastVoiceMatchScore !== null
+          ? `Voiceprint Verified (${Math.round(lastVoiceMatchScore * 100)}%)`
+          : `Voiceprint Enrolled (${voiceConfig.speakerProfile.pitchHz} Hz)`;
+      root.appendChild(sp);
+    }
+
+    const tx = doc.createElement('div');
+    tx.style.cssText = 'font-size:11px;color:#cbd5e1;font-family:monospace;word-break:break-word;';
+    tx.textContent = `Heard: ${voiceTranscript || `Say "${voiceConfig.wakeWordPhrase}"...`}`;
+    root.appendChild(tx);
+
+    if (voiceReply) {
+      const rp = doc.createElement('div');
+      rp.style.cssText =
+        'font-size:11px;background:rgba(8,51,68,0.55);border:1px solid rgba(34,211,238,0.25);padding:6px 8px;border-radius:6px;color:#ecfeff;';
+      rp.textContent = voiceReply;
+      root.appendChild(rp);
+    }
+
+    if (pendingBrowserPrompt) {
+      const confRow = doc.createElement('div');
+      confRow.style.cssText = 'display:flex;gap:6px;';
+      const yesBtn = doc.createElement('button');
+      yesBtn.textContent = pendingBrowserPrompt.confirmLabel;
+      yesBtn.style.cssText =
+        'flex:1;padding:6px;border-radius:6px;border:1px solid rgba(34,211,238,0.45);background:rgba(6,182,212,0.25);color:#cffafe;font-size:11px;cursor:pointer;';
+      yesBtn.onclick = () => void confirmBrowserFallback('CONFIRM');
+      const noBtn = doc.createElement('button');
+      noBtn.textContent = pendingBrowserPrompt.cancelLabel;
+      noBtn.style.cssText =
+        'padding:6px 10px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.08);color:#e2e8f0;font-size:11px;cursor:pointer;';
+      noBtn.onclick = () => void confirmBrowserFallback('CANCEL');
+      confRow.append(yesBtn, noBtn);
+      root.appendChild(confRow);
+    }
+
+    if (lastSearchUrl) {
+      const link = doc.createElement('a');
+      link.href = lastSearchUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = 'Open Search Result in Browser';
+      link.style.cssText = 'font-size:11px;color:#22d3ee;text-decoration:underline;';
+      root.appendChild(link);
+    }
+
+    const controls = doc.createElement('div');
+    controls.style.cssText = 'display:flex;gap:6px;margin-top:4px;';
+    const micBtn = doc.createElement('button');
+    micBtn.textContent = status?.micActive ? 'Stop Mic' : 'Start Wake Mic';
+    micBtn.style.cssText =
+      'flex:1;padding:6px;border-radius:6px;border:1px solid rgba(34,211,238,0.4);background:rgba(6,182,212,0.2);color:#cffafe;font-size:11px;cursor:pointer;';
+    micBtn.onclick = () =>
+      void (status?.micActive ? stopVoiceCapture() : startVoiceCapture('WAKE_WORD'));
+
+    const stopBtn = doc.createElement('button');
+    stopBtn.textContent = status?.emergencyStopActive ? 'Resume' : 'E-Stop';
+    stopBtn.style.cssText =
+      'padding:6px 10px;border-radius:6px;border:1px solid rgba(244,63,94,0.45);background:rgba(244,63,94,0.2);color:#ffe4e6;font-size:11px;cursor:pointer;';
+    stopBtn.onclick = () =>
+      void (status?.emergencyStopActive
+        ? resetEmergencyStop()
+        : triggerEmergencyStop('ui', 'E-Stop from Voice Popout HUD'));
+
+    controls.append(micBtn, stopBtn);
+    root.appendChild(controls);
+  }, [
+    confirmBrowserFallback,
+    lastSearchUrl,
+    lastVoiceMatchScore,
+    pendingBrowserPrompt,
+    popoutHudOpen,
+    resetEmergencyStop,
+    startVoiceCapture,
+    status?.emergencyStopActive,
+    status?.micActive,
+    stopVoiceCapture,
+    triggerEmergencyStop,
+    voiceConfig.speakerProfile,
+    voiceConfig.wakeWordPhrase,
+    voiceProcessing,
+    voiceReply,
+    voiceRms,
+    voiceTranscript,
+    voiceVadActive,
+  ]);
 
   const submitAiCommand = useCallback(async (req: AiPromptRequest) => {
     const res = await ipcClient.submitAiPrompt(req);
@@ -1196,22 +1692,35 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshRemoteState = useCallback(async () => {
-    const [nextRemoteStatus, nextDevices, nextSessions, nextStatus, nextApprovals, nextJobs, nextAudit] =
-      await Promise.all([
-        ipcClient.getRemoteStatus(),
-        ipcClient.listRemoteDevices(),
-        ipcClient.listRemoteSessions(),
-        ipcClient.getStatus(),
-        ipcClient.listApprovals(),
-        ipcClient.listTerminalJobs().catch(() => []),
-        ipcClient.queryAudit(),
-      ]);
+    const [
+      nextRemoteStatus,
+      nextDevices,
+      nextSessions,
+      nextStatus,
+      nextApprovals,
+      nextJobs,
+      nextAlerts,
+      nextAudioRoute,
+      nextAudit,
+    ] = await Promise.all([
+      ipcClient.getRemoteStatus(),
+      ipcClient.listRemoteDevices(),
+      ipcClient.listRemoteSessions(),
+      ipcClient.getStatus(),
+      ipcClient.listApprovals(),
+      ipcClient.listTerminalJobs().catch(() => []),
+      ipcClient.listCompanionAlerts().catch(() => []),
+      ipcClient.getCompanionAudioRoute().catch(() => DEFAULT_COMPANION_AUDIO_ROUTE),
+      ipcClient.queryAudit(),
+    ]);
     setRemoteStatus(nextRemoteStatus);
     setRemoteDevices(nextDevices);
     setRemoteSessions(nextSessions);
     setStatus(nextStatus);
     setApprovals(nextApprovals);
     setTerminalJobs(nextJobs);
+    setCompanionAlerts(nextAlerts);
+    setCompanionAudioRoute(nextAudioRoute);
     setAuditLogs(nextAudit);
   }, []);
 
@@ -1285,6 +1794,60 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     },
     [refreshRemoteState]
   );
+
+  const acknowledgeCompanionAlert = useCallback(
+    async (id: string, remoteToken?: string) => {
+      const updated = await ipcClient.acknowledgeCompanionAlert(id, remoteToken);
+      await refreshRemoteState();
+      return updated;
+    },
+    [refreshRemoteState]
+  );
+
+  const saveCompanionAudioRoute = useCallback(
+    async (input: CompanionAudioRouteInput, remoteToken?: string) => {
+      const updated = await ipcClient.updateCompanionAudioRoute(input, remoteToken);
+      setCompanionAudioRoute(updated);
+      await refreshRemoteState();
+      return updated;
+    },
+    [refreshRemoteState]
+  );
+
+  const refreshProfiler = useCallback(async () => {
+    const snap = await ipcClient.getProfilerSnapshot();
+    setProfilerSnapshot(snap);
+    return snap;
+  }, []);
+
+  const refreshReleaseReadiness = useCallback(async () => {
+    const checklist = await ipcClient.getReleaseReadiness();
+    setReleaseReadiness(checklist);
+    return checklist;
+  }, []);
+
+  const runSecurityAudit = useCallback(async () => {
+    const report = await ipcClient.runFullSecurityAudit();
+    setSecurityReport(report);
+    const [nextAudit, nextReadiness] = await Promise.all([
+      ipcClient.queryAudit(),
+      ipcClient.getReleaseReadiness(),
+    ]);
+    setAuditLogs(nextAudit);
+    setReleaseReadiness(nextReadiness);
+    return report;
+  }, []);
+
+  const createSystemBackup = useCallback(async () => {
+    const res = await ipcClient.createStateBackup();
+    const [nextAudit, nextReadiness] = await Promise.all([
+      ipcClient.queryAudit(),
+      ipcClient.getReleaseReadiness(),
+    ]);
+    setAuditLogs(nextAudit);
+    setReleaseReadiness(nextReadiness);
+    return res;
+  }, []);
 
   // Poll active running terminal jobs periodically for live stdout/stderr streaming
   useEffect(() => {
@@ -1404,6 +1967,8 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       }
 
       setCameraRunning(true);
+      setGestureControlArmed(true);
+      setLastGestureFeedback('Camera active — Gestures Armed (Air Cursor, Scroll, Pinch, Zoom)');
       if (!trackerReady) {
         return;
       }
@@ -1433,6 +1998,61 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
           );
           setGestureSnapshot(snap);
 
+          const mirrored = visionCalRef.current.mirrored;
+          const visualCursor = snap.cursor
+            ? {
+                x: Number((mirrored ? 1 - snap.cursor.x : snap.cursor.x).toFixed(4)),
+                y: snap.cursor.y,
+              }
+            : null;
+
+          if (
+            gestureArmedRef.current &&
+            !emergencyStopRef.current &&
+            !snap.pausedByClutch &&
+            visualCursor &&
+            (snap.state === 'ACTIVATED' || snap.state === 'EXECUTING')
+          ) {
+            if (t0 - lastAirCursorUpdateMsRef.current >= 24) {
+              lastAirCursorUpdateMsRef.current = t0;
+              setAirCursorPos(visualCursor);
+            }
+          } else if (hands.length === 0 || snap.pausedByClutch || !gestureArmedRef.current) {
+            if (t0 - lastAirCursorUpdateMsRef.current >= 90) {
+              lastAirCursorUpdateMsRef.current = t0;
+              setAirCursorPos(null);
+            }
+          }
+
+          // Smooth immediate UI DOM execution (60fps scroll & two-hand zoom) independent of host IPC throttle
+          if (
+            gestureArmedRef.current &&
+            !emergencyStopRef.current &&
+            !snap.pausedByClutch &&
+            (snap.state === 'ACTIVATED' || snap.state === 'EXECUTING')
+          ) {
+            if (
+              snap.mappedAction === 'scroll' &&
+              snap.scrollDelta &&
+              Math.abs(snap.scrollDelta.dy) >= 0.0012
+            ) {
+              const pxDelta = Math.round(snap.scrollDelta.dy * 2200);
+              const mainEl = document.querySelector('main');
+              if (mainEl) {
+                mainEl.scrollBy({ top: pxDelta, behavior: 'auto' });
+              }
+              window.scrollBy({ top: pxDelta, behavior: 'auto' });
+              setLastGestureFeedback(`Two-Finger Scroll (${pxDelta > 0 ? 'Down' : 'Up'})`);
+            } else if (snap.mappedAction === 'zoom_resize' && snap.zoomDelta !== null) {
+              const delta = snap.zoomDelta;
+              setWorkspaceZoom((prev) => {
+                const next = Number(Math.min(1.45, Math.max(0.75, prev + delta * 1.8)).toFixed(2));
+                setLastGestureFeedback(`Two-Hand Zoom -> ${Math.round(next * 100)}%`);
+                return next;
+              });
+            }
+          }
+
           // Handle Open Palm toggle_gesture_control when camera is running
           if (
             !emergencyStopRef.current &&
@@ -1443,7 +2063,9 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
             lastGestureDispatchMsRef.current = t0;
             setGestureControlArmed((prev) => {
               const next = !prev;
-              setLastGestureFeedback(next ? 'Open Palm -> Gesture Dispatch Armed' : 'Open Palm -> Gesture Dispatch Disarmed');
+              setLastGestureFeedback(
+                next ? 'Open Palm -> Gesture Dispatch Armed' : 'Open Palm -> Gesture Dispatch Disarmed'
+              );
               return next;
             });
           } else if (
@@ -1451,46 +2073,71 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
             !emergencyStopRef.current &&
             (snap.state === 'ACTIVATED' || snap.state === 'EXECUTING') &&
             snap.mappedAction &&
-            t0 - lastGestureDispatchMsRef.current >= 220
+            t0 - lastGestureDispatchMsRef.current >= 180
           ) {
             lastGestureDispatchMsRef.current = t0;
             const dState = desktopStateRef.current;
             const focusedHwnd =
               dState?.windows.find((w) => w.focused)?.hwnd ?? dState?.windows[0]?.hwnd;
+            const hostCursor = visualCursor ?? snap.cursor;
 
-            if (snap.mappedAction === 'mouse_move' && snap.cursor) {
-              setLastGestureFeedback(`Index Point -> Air Mouse (${snap.cursor.x.toFixed(2)}, ${snap.cursor.y.toFixed(2)})`);
+            if (snap.mappedAction === 'mouse_move' && hostCursor) {
+              setLastGestureFeedback(`Index Point -> Air Mouse (${hostCursor.x.toFixed(2)}, ${hostCursor.y.toFixed(2)})`);
               void runDesktopAction({
                 action: 'mouse.move',
-                params: { x: snap.cursor.x, y: snap.cursor.y },
+                params: { x: hostCursor.x, y: hostCursor.y },
                 source: 'gesture',
               }).catch(() => undefined);
-            } else if (snap.mappedAction === 'left_click' && snap.state === 'ACTIVATED' && snap.cursor) {
+            } else if (snap.mappedAction === 'left_click' && snap.state === 'ACTIVATED' && hostCursor) {
               setLastGestureFeedback(`Pinch -> Left Click`);
+              const px = Math.round(hostCursor.x * window.innerWidth);
+              const py = Math.round(hostCursor.y * window.innerHeight);
+              const target = document.elementFromPoint(px, py) as HTMLElement | null;
+              if (target) {
+                target.focus?.();
+                target.click?.();
+              }
               void runDesktopAction({
                 action: 'mouse.click',
-                params: { x: snap.cursor.x, y: snap.cursor.y },
+                params: { x: hostCursor.x, y: hostCursor.y },
                 source: 'gesture',
               }).catch(() => undefined);
-            } else if (snap.mappedAction === 'right_click' && snap.state === 'ACTIVATED' && snap.cursor) {
+            } else if (snap.mappedAction === 'right_click' && snap.state === 'ACTIVATED' && hostCursor) {
               setLastGestureFeedback(`Gesture -> Right Click`);
               void runDesktopAction({
                 action: 'mouse.right_click',
-                params: { x: snap.cursor.x, y: snap.cursor.y },
+                params: { x: hostCursor.x, y: hostCursor.y },
                 source: 'gesture',
               }).catch(() => undefined);
-            } else if (snap.mappedAction === 'double_click' && snap.state === 'ACTIVATED' && snap.cursor) {
+            } else if (snap.mappedAction === 'double_click' && snap.state === 'ACTIVATED' && hostCursor) {
               setLastGestureFeedback(`Double Pinch -> Double Click`);
+              const px = Math.round(hostCursor.x * window.innerWidth);
+              const py = Math.round(hostCursor.y * window.innerHeight);
+              const target = document.elementFromPoint(px, py) as HTMLElement | null;
+              if (target) {
+                target.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+              }
               void runDesktopAction({
                 action: 'mouse.double_click',
-                params: { x: snap.cursor.x, y: snap.cursor.y },
+                params: { x: hostCursor.x, y: hostCursor.y },
                 source: 'gesture',
               }).catch(() => undefined);
             } else if (snap.mappedAction === 'scroll' && snap.scrollDelta) {
-              setLastGestureFeedback(`Two-Finger -> Scroll`);
               void runDesktopAction({
                 action: 'mouse.scroll',
                 params: { deltaX: snap.scrollDelta.dx, deltaY: snap.scrollDelta.dy },
+                source: 'gesture',
+              }).catch(() => undefined);
+            } else if (snap.mappedAction === 'zoom_resize' && snap.zoomDelta !== null && focusedHwnd) {
+              const targetWin = dState?.windows.find((w) => w.hwnd === focusedHwnd);
+              const factor = Math.max(0.8, Math.min(1.25, 1 + snap.zoomDelta * 1.5));
+              void runDesktopAction({
+                action: 'window.resize',
+                params: {
+                  hwnd: focusedHwnd,
+                  width: Math.round((targetWin?.width ?? 1200) * factor),
+                  height: Math.round((targetWin?.height ?? 800) * factor),
+                },
                 source: 'gesture',
               }).catch(() => undefined);
             } else if (snap.mappedAction === 'minimize_window' && snap.state === 'ACTIVATED' && focusedHwnd) {
@@ -1604,6 +2251,20 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         cameraFps,
         cameraInferenceMs,
         lastGestureFeedback,
+        airCursorPos,
+        workspaceZoom,
+        setWorkspaceZoom,
+        lastVoiceMatchScore,
+        voiceEnrolling,
+        voiceEnrollProgress,
+        pendingBrowserPrompt,
+        lastSearchUrl,
+        popoutHudOpen,
+        openPopoutVoiceHud,
+        closePopoutVoiceHud,
+        enrollMyVoice,
+        clearVoiceProfile,
+        confirmBrowserFallback,
         policies,
         auditLogs,
         aiPlans,
@@ -1622,6 +2283,11 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         remoteStatus,
         remoteDevices,
         remoteSessions,
+        companionAlerts,
+        companionAudioRoute,
+        companionSseConnected,
+        mobileCompanionMode,
+        setMobileCompanionMode,
         loading,
         error,
         hudVisible,
@@ -1691,6 +2357,15 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         revokeRemoteSession,
         runRemoteGatewayCommand,
         refreshRemoteState,
+        acknowledgeCompanionAlert,
+        saveCompanionAudioRoute,
+        profilerSnapshot,
+        securityReport,
+        releaseReadiness,
+        refreshProfiler,
+        runSecurityAudit,
+        createSystemBackup,
+        refreshReleaseReadiness,
       }}
     >
       {/* Persistent offscreen video decoder keeps MediaPipe tracking & gestures live across all navigation tabs */}

@@ -22,6 +22,7 @@ import { PAGE_MANIFEST, PageId } from '../../packages/shared-contracts/src/index
 import { useJarvis } from '../state/JarvisContext';
 import { FloatingHud } from './FloatingHud';
 import { SystemTrayMenu } from './SystemTrayMenu';
+import { AirCursorOverlay } from './AirCursorOverlay';
 
 const PAGE_ICONS: Record<PageId, React.ComponentType<{ className?: string }>> = {
   dashboard: Activity,
@@ -38,6 +39,16 @@ const PAGE_ICONS: Record<PageId, React.ComponentType<{ className?: string }>> = 
   settings: Settings,
 };
 
+function zoomScaleClass(zoom: number): string {
+  if (zoom <= 0.8) return 'scale-75';
+  if (zoom <= 0.92) return 'scale-90';
+  if (zoom < 1) return 'scale-95';
+  if (zoom === 1) return 'scale-100';
+  if (zoom <= 1.08) return 'scale-105';
+  if (zoom <= 1.2) return 'scale-110';
+  return 'scale-125';
+}
+
 export function DesktopShell({ children }: { children: React.ReactNode }) {
   const {
     activePage,
@@ -53,6 +64,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
     resetEmergencyStop,
     gestureControlArmed,
     cameraRunning,
+    workspaceZoom,
   } = useJarvis();
 
   const currentManifest = PAGE_MANIFEST.find((p) => p.id === activePage) ?? PAGE_MANIFEST[0]!;
@@ -62,6 +74,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
     return (
       <div className="min-h-screen bg-[#050811] text-slate-200 flex items-center justify-center p-6">
         <FloatingHud />
+        <AirCursorOverlay />
         <div className="max-w-md w-full rounded-xl border border-cyan-400/20 bg-[#0B1221] p-6 space-y-4">
           <div className="flex items-center justify-between">
             <span className="font-[Outfit] text-lg font-semibold text-white">JARVIS Minimized to Tray</span>
@@ -74,14 +87,14 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={() => setMinimizedToTray(false)}
-              className="px-4 py-2 rounded-lg bg-cyan-500/20 border border-cyan-400/40 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/30 transition-colors"
+              className="px-4 py-2 rounded-lg bg-cyan-500/20 border border-cyan-400/40 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/30 transition-colors whitespace-nowrap"
             >
               Restore Window
             </button>
             <button
               type="button"
               onClick={() => setHudVisible((v) => !v)}
-              className="px-4 py-2 rounded-lg border border-white/15 bg-white/5 text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors"
+              className="px-4 py-2 rounded-lg border border-white/15 bg-white/5 text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors whitespace-nowrap"
             >
               {hudVisible ? 'Hide Floating HUD' : 'Show Floating HUD'}
             </button>
@@ -94,6 +107,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-screen bg-[#050811] text-slate-100 flex items-center justify-center">
       <FloatingHud />
+      <AirCursorOverlay />
 
       <div
         className={`flex flex-col bg-[#050811] transition-all duration-200 ${
@@ -197,7 +211,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
               {PAGE_MANIFEST.map((item) => {
                 const Icon = PAGE_ICONS[item.id];
                 const active = activePage === item.id;
-                const phaseReady = item.enabledInPhase <= (status?.phase ?? 10);
+                const phaseReady = item.enabledInPhase <= (status?.phase ?? 12);
                 return (
                   <button
                     key={item.id}
@@ -225,13 +239,15 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
 
             <div className="mt-4 pt-3 border-t border-white/8 px-2 text-[11px] text-slate-400 space-y-1">
               <div className="font-mono text-slate-300">Hotkey: Ctrl+Shift+Esc / X</div>
-              <div>Phase 10 · Secure Remote Access</div>
+              <div>Phase 12 · Release v1.0.0</div>
             </div>
           </aside>
 
           {/* Viewport Content */}
-          <main className="flex-1 overflow-y-auto p-6 md:p-8 bg-[#050811]">
-            {children}
+          <main className="flex-1 overflow-auto p-6 md:p-8 bg-[#050811]">
+            <div className={`origin-top transition-transform duration-150 ${zoomScaleClass(workspaceZoom)}`}>
+              {children}
+            </div>
           </main>
         </div>
       </div>

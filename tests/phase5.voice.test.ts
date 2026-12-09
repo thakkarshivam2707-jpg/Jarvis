@@ -83,4 +83,46 @@ describe('Phase 5 Voice & Multilingual Engine', () => {
       host.stopSidecar();
     }
   });
+
+  it('processes voice turns for wake-word gating, tab navigation, Hinglish app launch, and conversation', async () => {
+    const host = createTempHost();
+    try {
+      await host.startSidecar();
+
+      const ignored = await host.processVoiceCommand({
+        text: 'hello there',
+        mode: 'WAKE_WORD',
+        speakAudio: false,
+      });
+      expect(ignored.actionTaken).toBe('WAKE_WORD_IGNORED');
+      expect(ignored.detection.wakeWordDetected).toBe(false);
+
+      const nav = await host.processVoiceCommand({
+        text: 'Hey Jarvis, open Live Camera',
+        mode: 'WAKE_WORD',
+        speakAudio: false,
+      });
+      expect(nav.actionTaken).toBe('NAVIGATED');
+      expect(nav.navigateTo).toBe('live-camera');
+      expect(nav.replyText).toContain('Live Camera');
+
+      const hinglishPlan = await host.processVoiceCommand({
+        text: 'Hey Jarvis, bhai notepad kholo',
+        mode: 'WAKE_WORD',
+        speakAudio: false,
+      });
+      expect(['PLAN_EXECUTED', 'APPROVAL_QUEUED']).toContain(hinglishPlan.actionTaken);
+      expect(hinglishPlan.plan).not.toBeNull();
+
+      const chat = await host.processVoiceCommand({
+        text: 'Hey Jarvish, namaste',
+        mode: 'WAKE_WORD',
+        speakAudio: false,
+      });
+      expect(chat.actionTaken).toBe('CONVERSATION');
+      expect(chat.replyText.length).toBeGreaterThan(5);
+    } finally {
+      host.stopSidecar();
+    }
+  }, 25000);
 });

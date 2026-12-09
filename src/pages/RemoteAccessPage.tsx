@@ -9,6 +9,7 @@ import {
   Radio,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
   Terminal,
   Trash2,
   XCircle,
@@ -21,8 +22,14 @@ import {
   RemoteRelayMode,
   RemoteScope,
 } from '../../packages/shared-contracts/src/index';
+import { AndroidCompanionPanel } from '../components/AndroidCompanionPanel';
+import { PairingUriCard } from '../components/PairingUriCard';
 import { ipcClient } from '../services/ipcClient';
 import { useJarvis } from '../state/JarvisContext';
+import {
+  generateBrowserEd25519Identity,
+  signUtf8Ed25519,
+} from '../utils/companionCrypto';
 
 const ALL_SCOPES: RemoteScope[] = [
   'status.read',
@@ -32,46 +39,6 @@ const ALL_SCOPES: RemoteScope[] = [
   'terminal.propose',
   'emergency.stop',
 ];
-
-function arrayBufferToBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    binary += String.fromCharCode(bytes[i]!);
-  }
-  return btoa(binary);
-}
-
-function spkiBufferToPem(buf: ArrayBuffer): string {
-  const b64 = arrayBufferToBase64(buf);
-  const lines = b64.match(/.{1,64}/g)?.join('\n') ?? b64;
-  return `-----BEGIN PUBLIC KEY-----\n${lines}\n-----END PUBLIC KEY-----`;
-}
-
-async function generateBrowserEd25519Identity(): Promise<{
-  publicKeyPem: string;
-  privateKey: CryptoKey;
-}> {
-  if (typeof crypto === 'undefined' || !crypto.subtle) {
-    throw new Error('WebCrypto subtle API is unavailable in this browser context.');
-  }
-  const keyPair = (await crypto.subtle.generateKey(
-    { name: 'Ed25519' },
-    true,
-    ['sign', 'verify']
-  )) as CryptoKeyPair;
-  const spki = await crypto.subtle.exportKey('spki', keyPair.publicKey);
-  return {
-    publicKeyPem: spkiBufferToPem(spki),
-    privateKey: keyPair.privateKey,
-  };
-}
-
-async function signUtf8Ed25519(privateKey: CryptoKey, message: string): Promise<string> {
-  const bytes = new TextEncoder().encode(message);
-  const sig = await crypto.subtle.sign('Ed25519', privateKey, bytes);
-  return arrayBufferToBase64(sig);
-}
 
 export function RemoteAccessPage() {
   const {
@@ -124,6 +91,8 @@ export function RemoteAccessPage() {
   const [remoteCommand, setRemoteCommand] = useState<string>('git status');
   const [commandOutput, setCommandOutput] = useState<Record<string, unknown> | null>(null);
 
+  const [viewMode, setViewMode] = useState<'gateway' | 'companion'>('gateway');
+  const [loadedPairUri, setLoadedPairUri] = useState<string>('');
   const [busy, setBusy] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -378,8 +347,8 @@ export function RemoteAccessPage() {
       <section className="rounded-xl border border-cyan-400/20 bg-[#0B1221] p-6 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-5 border-b border-white/10">
           <div className="space-y-1.5">
-            <div className="flex items-center gap-2.5 text-xs text-slate-400">
-              <span>Phase 10 Secure Remote Access</span>
+            <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-400">
+              <span>Phase 11 Android Companion & Remote Access</span>
               <span aria-hidden="true">·</span>
               <span>Outbound Encrypted Relay</span>
               <span aria-hidden="true">·</span>
@@ -388,14 +357,39 @@ export function RemoteAccessPage() {
               </span>
             </div>
             <h1 className="font-[Outfit] text-2xl font-semibold text-white">
-              Outbound Gateway & Ed25519 Device Pairing
+              Outbound Gateway, Ed25519 Pairing & Android Companion
             </h1>
             <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
-              Connects strictly outbound over TLS/WireGuard without exposing raw host ports. Paired devices authenticate via Ed25519 signatures, receive short-lived tokens, and honor full 10-step terminal approval parity.
+              Connects strictly outbound over TLS/WireGuard without exposing raw host ports. Paired Android and browser companions authenticate via Ed25519 signatures, receive live push alerts, route Bluetooth headset audio, and honor 10-step terminal approval parity.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <div className="inline-flex rounded-lg border border-white/15 bg-[#050811] p-0.5">
+              <button
+                type="button"
+                onClick={() => setViewMode('gateway')}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                  viewMode === 'gateway'
+                    ? 'bg-cyan-500/20 text-cyan-100'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Host Gateway & Pairing
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('companion')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                  viewMode === 'companion'
+                    ? 'bg-cyan-500/20 text-cyan-100'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Smartphone className="w-3.5 h-3.5" />
+                Android Companion Console
+              </button>
+            </div>
             <button
               type="button"
               disabled={busy}
@@ -642,17 +636,13 @@ export function RemoteAccessPage() {
             </div>
 
             {ticket && (
-              <div className="p-3 rounded-lg border border-white/10 bg-[#050811] space-y-1 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Active Ticket</span>
-                  <span className="font-mono text-cyan-300 font-semibold tabular-nums">
-                    {ticket.pairCode} · {ticket.consumed ? 'CONSUMED' : 'READY'}
-                  </span>
-                </div>
-                <div className="font-mono text-[11px] text-slate-400 truncate">
-                  ID: {ticket.id} · Expires: {new Date(ticket.expiresAt).toLocaleTimeString()}
-                </div>
-              </div>
+              <PairingUriCard
+                ticket={ticket}
+                onUseInCompanion={(uri) => {
+                  setLoadedPairUri(uri);
+                  setViewMode('companion');
+                }}
+              />
             )}
 
             <button
@@ -1051,6 +1041,19 @@ export function RemoteAccessPage() {
           </div>
         </div>
       </section>
+
+      {viewMode === 'companion' && (
+        <AndroidCompanionPanel
+          initialPairUri={loadedPairUri || ticket?.companionUri || ''}
+          activeTicket={ticket}
+          externalToken={activeRemoteToken}
+          externalDeviceId={activeRemoteDeviceId}
+          onExternalTokenChange={(tok, devId) => {
+            setActiveRemoteToken(tok);
+            setActiveRemoteDeviceId(devId);
+          }}
+        />
+      )}
     </div>
   );
 }

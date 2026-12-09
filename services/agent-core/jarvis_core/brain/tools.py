@@ -158,6 +158,24 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
         "availableInPhase": 10,
         "parameters": {},
     },
+    {
+        "name": "companion.status",
+        "description": "Inspect paired Android Companion status, Bluetooth/phone audio routing, and approval push alert queue.",
+        "scope": "remote.read",
+        "riskTier": 0,
+        "defaultDecision": "ALLOW",
+        "availableInPhase": 11,
+        "parameters": {},
+    },
+    {
+        "name": "system.release_audit",
+        "description": "Run Phase 12 optimization profiler, red-team security checks, and release readiness verification.",
+        "scope": "security.audit",
+        "riskTier": 0,
+        "defaultDecision": "ALLOW",
+        "availableInPhase": 12,
+        "parameters": {},
+    },
 ]
 
 

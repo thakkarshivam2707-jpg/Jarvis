@@ -1,4 +1,241 @@
-import { VoiceConfig, VoiceProbePayload } from '../../packages/shared-contracts/src/index';
+import {
+  VoiceConfig,
+  VoiceProbePayload,
+  VoiceSpeakerProfile,
+} from '../../packages/shared-contracts/src/index';
+
+export interface LiveAcousticFrame {
+  pitchHz: number;
+  spectralCentroidHz: number;
+  bandProfile: number[];
+}
+
+function estimatePitchHz(samples: Float32Array, sampleRate: number): number {
+  const minLag = Math.max(20, Math.floor(sampleRate / 380));
+  const maxLag = Math.min(samples.length - 2, Math.floor(sampleRate / 70));
+  let bestLag = -1;
+  let bestCorr = 0;
+
+  let energy = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i] ?? 0;
+    energy += s * s;
+  }
+  if (energy < 1e-6) return 155;
+
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let corr = 0;
+    for (let i = 0; i < samples.length - lag; i++) {
+      corr += (samples[i] ?? 0) * (samples[i + lag] ?? 0);
+    }
+    const norm = corr / energy;
+    if (norm > bestCorr) {
+      bestCorr = norm;
+      bestLag = lag;
+    }
+  }
+  if (bestLag <= 0 || bestCorr < 0.25) return 155;
+  return Math.max(65, Math.min(420, sampleRate / bestLag));
+}
+
+function extractAcousticFrame(
+  analyser: AnalyserNode,
+  timeSamples: Float32Array,
+  freqData: Uint8Array<ArrayBuffer>,
+  sampleRate: number
+): LiveAcousticFrame {
+  analyser.getByteFrequencyData(freqData);
+  const binHz = sampleRate / (analyser.fftSize || 512);
+  let weightedSum = 0;
+  let totalMag = 0;
+  const maxHz = 4200;
+  const bands = new Array<number>(8).fill(0);
+  const bandSpan = maxHz / 8;
+
+  for (let i = 1; i < freqData.length; i++) {
+    const hz = i * binHz;
+    if (hz > maxHz) break;
+    const mag = (freqData[i] ?? 0) / 255;
+    weightedSum += hz * mag;
+    totalMag += mag;
+    const bIdx = Math.min(7, Math.floor(hz / bandSpan));
+    bands[bIdx] = (bands[bIdx] ?? 0) + mag;
+  }
+
+  const bandNorm = Math.sqrt(bands.reduce((acc, v) => acc + v * v, 0)) || 1;
+  const bandProfile = bands.map((v) => Number((v / bandNorm).toFixed(4)));
+  const centroid = totalMag > 0.01 ? Math.max(150, Math.min(4500, weightedSum / totalMag)) : 650;
+  const pitchHz = estimatePitchHz(timeSamples, sampleRate);
+
+  return {
+    pitchHz: Number(pitchHz.toFixed(1)),
+    spectralCentroidHz: Number(centroid.toFixed(1)),
+    bandProfile,
+  };
+}
+
+export function compareVoiceSignatures(
+  live: LiveAcousticFrame,
+  enrolled: VoiceSpeakerProfile
+): number {
+  const len = Math.min(live.bandProfile.length, enrolled.bandProfile.length);
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < len; i++) {
+    const a = live.bandProfile[i] ?? 0;
+    const b = enrolled.bandProfile[i] ?? 0;
+    dot += a * b;
+    normA += a * a;
+    normB += b * b;
+  }
+  const bandCos = normA > 0 && normB > 0 ? dot / (Math.sqrt(normA) * Math.sqrt(normB)) : 0.7;
+  const pitchDiff = Math.abs(live.pitchHz - enrolled.pitchHz) / Math.max(120, enrolled.pitchHz);
+  const pitchSim = Math.max(0, 1 - pitchDiff * 1.15);
+  const centroidDiff =
+    Math.abs(live.spectralCentroidHz - enrolled.spectralCentroidHz) / 1800;
+  const centroidSim = Math.max(0, 1 - centroidDiff);
+
+  const score = bandCos * 0.55 + pitchSim * 0.3 + centroidSim * 0.15;
+  return Number(Math.max(0, Math.min(1, score)).toFixed(3));
+}
+
+export function averageAcousticFrames(frames: LiveAcousticFrame[]): LiveAcousticFrame | null {
+  if (frames.length === 0) return null;
+  const n = frames.length;
+  const pitchHz = frames.reduce((s, f) => s + f.pitchHz, 0) / n;
+  const centroid = frames.reduce((s, f) => s + f.spectralCentroidHz, 0) / n;
+  const bandCount = frames[0]?.bandProfile.length ?? 8;
+  const accum = new Array<number>(bandCount).fill(0);
+  for (const f of frames) {
+    for (let i = 0; i < bandCount; i++) {
+      accum[i] = (accum[i] ?? 0) + (f.bandProfile[i] ?? 0);
+    }
+  }
+  const norm = Math.sqrt(accum.reduce((s, v) => s + v * v, 0)) || 1;
+  return {
+    pitchHz: Number(pitchHz.toFixed(1)),
+    spectralCentroidHz: Number(centroid.toFixed(1)),
+    bandProfile: accum.map((v) => Number((v / norm).toFixed(4))),
+  };
+}
+
+export async function enrollSpeakerVoice(options: {
+  inputDeviceId?: string;
+  samplePhrase: string;
+  ownerLabel?: string;
+  durationMs?: number;
+  vadThreshold?: number;
+  onProgress?: (pct: number, rms: number) => void;
+}): Promise<VoiceSpeakerProfile> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Microphone hardware API unavailable in this browser.');
+  }
+  const hasRealInput =
+    Boolean(options.inputDeviceId) &&
+    options.inputDeviceId !== 'default' &&
+    !options.inputDeviceId?.startsWith('audioinput-');
+
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        deviceId: hasRealInput ? { exact: options.inputDeviceId } : undefined,
+        noiseSuppression: true,
+        echoCancellation: true,
+        autoGainControl: true,
+      },
+      video: false,
+    });
+  } catch {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  }
+
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const ctx = new AudioCtx();
+  if (ctx.state === 'suspended') {
+    await ctx.resume().catch(() => undefined);
+  }
+
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  source.connect(analyser);
+
+  const timeSamples = new Float32Array(analyser.fftSize);
+  const freqData = new Uint8Array(analyser.frequencyBinCount);
+  const frames: LiveAcousticFrame[] = [];
+  const durationMs = options.durationMs ?? 3000;
+  const gate = Math.max(0.006, (options.vadThreshold ?? 0.014) * 0.75);
+  const startedAt = performance.now();
+
+  try {
+    await new Promise<void>((resolve) => {
+      const sampleLoop = () => {
+        const elapsed = performance.now() - startedAt;
+        analyser.getFloatTimeDomainData(timeSamples);
+        let sum = 0;
+        for (let i = 0; i < timeSamples.length; i++) {
+          const s = timeSamples[i] ?? 0;
+          sum += s * s;
+        }
+        const rms = Math.sqrt(sum / timeSamples.length);
+        if (rms >= gate) {
+          frames.push(extractAcousticFrame(analyser, timeSamples, freqData, ctx.sampleRate));
+        }
+        options.onProgress?.(Math.min(100, Math.round((elapsed / durationMs) * 100)), rms);
+        if (elapsed >= durationMs) {
+          resolve();
+          return;
+        }
+        requestAnimationFrame(sampleLoop);
+      };
+      requestAnimationFrame(sampleLoop);
+    });
+  } finally {
+    for (const track of stream.getTracks()) track.stop();
+    await ctx.close().catch(() => undefined);
+  }
+
+  const avg = averageAcousticFrames(frames);
+  if (!avg || frames.length < 4) {
+    throw new Error(
+      `No clear voice detected. Please speak "${options.samplePhrase}" into your microphone and try again.`
+    );
+  }
+
+  return {
+    ownerLabel: options.ownerLabel || 'Primary User',
+    enrolledAt: new Date().toISOString(),
+    samplePhrase: options.samplePhrase,
+    pitchHz: avg.pitchHz,
+    spectralCentroidHz: avg.spectralCentroidHz,
+    bandProfile: avg.bandProfile,
+    similarityThreshold: 0.72,
+  };
+}
+
+export function openExternalSearchUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return false;
+    }
+    const anchor = document.createElement('a');
+    anchor.href = parsed.toString();
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface SpeechRecognitionEventLike {
   resultIndex: number;
@@ -164,6 +401,15 @@ export class LocalVoicePipeline {
   private lastBrowserTranscriptAt = 0;
   private replyAudio: HTMLAudioElement | null = null;
   private replyAudioPlaying = false;
+  private recentAcousticFrames: Array<{ t: number; frame: LiveAcousticFrame }> = [];
+
+  public getRecentAcousticSignature(): LiveAcousticFrame | null {
+    const cutoff = performance.now() - 4500;
+    const valid = this.recentAcousticFrames
+      .filter((entry) => entry.t >= cutoff)
+      .map((entry) => entry.frame);
+    return averageAcousticFrames(valid);
+  }
 
   public async start(
     config: VoiceConfig,
@@ -336,6 +582,7 @@ export class LocalVoicePipeline {
     };
 
     const samples = new Float32Array(analyser.fftSize);
+    const freqData = new Uint8Array(analyser.frequencyBinCount);
     const tick = () => {
       if (!this.active || !this.analyser) return;
       this.analyser.getFloatTimeDomainData(samples);
@@ -346,6 +593,14 @@ export class LocalVoicePipeline {
       }
       const rms = Math.sqrt(sum / samples.length);
       const speechDetected = rms >= config.vadThreshold;
+      const nowMs = performance.now();
+      if (speechDetected && !this.isSpeaking()) {
+        const frame = extractAcousticFrame(this.analyser, samples, freqData, ctx.sampleRate);
+        this.recentAcousticFrames.push({ t: nowMs, frame });
+        if (this.recentAcousticFrames.length > 40) {
+          this.recentAcousticFrames.shift();
+        }
+      }
       if (speechDetected && config.bargeInEnabled && this.isSpeaking()) {
         this.stopSpeaking();
         callbacks.onBargeIn();

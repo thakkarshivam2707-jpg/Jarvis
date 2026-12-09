@@ -137,12 +137,12 @@ export function classifyStaticLandmarks(
     return { gestureKey: 'OPEN_PALM', confidence: Number(Math.min(0.99, avgAll).toFixed(3)), cursor: null };
   }
 
-  if (ext.index >= 0.68 && ext.middle >= 0.68 && ext.ring <= 0.35 && ext.pinky <= 0.35) {
+  if (ext.index >= 0.58 && ext.middle >= 0.58 && ext.ring <= 0.48 && ext.pinky <= 0.48) {
     const conf = (ext.index + ext.middle + (1 - ext.ring) + (1 - ext.pinky)) / 4;
     return { gestureKey: 'TWO_FINGER_MOVE', confidence: Number(Math.min(0.98, conf).toFixed(3)), cursor };
   }
 
-  if (ext.index >= 0.7 && ext.middle <= 0.35 && ext.ring <= 0.35 && ext.pinky <= 0.35) {
+  if (ext.index >= 0.65 && ext.middle <= 0.42 && ext.ring <= 0.42 && ext.pinky <= 0.42) {
     const conf = (ext.index + (1 - ext.middle) + (1 - ext.ring)) / 3;
     return { gestureKey: 'INDEX_POINT', confidence: Number(Math.min(0.98, conf).toFixed(3)), cursor };
   }
@@ -255,10 +255,10 @@ export class LocalGestureEngine {
       const dist = dist2d(hands[0]!.landmarks[0]!, hands[1]!.landmarks[0]!);
       if (this.lastTwoHandDist !== null) {
         const delta = dist - this.lastTwoHandDist;
-        if (Math.abs(delta) >= 0.018) {
+        if (Math.abs(delta) >= 0.008) {
           zoomDelta = Number(delta.toFixed(4));
           dynamicGesture = 'TWO_HAND_ZOOM';
-          dynamicConf = Math.min(0.95, 0.72 + Math.abs(delta) * 3.5);
+          dynamicConf = Math.min(0.95, 0.74 + Math.abs(delta) * 4.5);
         }
       }
       this.lastTwoHandDist = dist;
@@ -266,27 +266,36 @@ export class LocalGestureEngine {
       this.lastTwoHandDist = null;
     }
 
+    const suppressSwipe =
+      staticRes.gestureKey === 'TWO_FINGER_MOVE' ||
+      staticRes.gestureKey === 'PINCH' ||
+      hands.length === 2;
+
     const wrist = primary.landmarks[0]!;
-    this.wristHistory.push({ t: timestampMs, x: wrist.x, y: wrist.y });
-    if (this.wristHistory.length > 12) this.wristHistory.shift();
-    if (this.wristHistory.length >= 3 && timestampMs - this.lastSwipeMs > 450) {
-      const first = this.wristHistory[0]!;
-      const dtSec = (timestampMs - first.t) / 1000;
-      if (dtSec >= 0.08 && dtSec <= 0.45) {
-        const vx = (wrist.x - first.x) / dtSec;
-        const vy = (wrist.y - first.y) / dtSec;
-        const speed = Math.hypot(vx, vy);
-        if (speed >= 0.85) {
-          this.lastSwipeMs = timestampMs;
-          dynamicGesture =
-            Math.abs(vx) >= Math.abs(vy)
-              ? vx > 0
-                ? 'SWIPE_RIGHT'
-                : 'SWIPE_LEFT'
-              : vy > 0
-              ? 'SWIPE_DOWN'
-              : 'SWIPE_UP';
-          dynamicConf = Number(Math.min(0.96, 0.68 + (speed - 0.85) * 0.25).toFixed(3));
+    if (suppressSwipe) {
+      this.wristHistory = [];
+    } else {
+      this.wristHistory.push({ t: timestampMs, x: wrist.x, y: wrist.y });
+      if (this.wristHistory.length > 12) this.wristHistory.shift();
+      if (this.wristHistory.length >= 3 && timestampMs - this.lastSwipeMs > 450) {
+        const first = this.wristHistory[0]!;
+        const dtSec = (timestampMs - first.t) / 1000;
+        if (dtSec >= 0.08 && dtSec <= 0.45) {
+          const vx = (wrist.x - first.x) / dtSec;
+          const vy = (wrist.y - first.y) / dtSec;
+          const speed = Math.hypot(vx, vy);
+          if (speed >= 0.95) {
+            this.lastSwipeMs = timestampMs;
+            dynamicGesture =
+              Math.abs(vx) >= Math.abs(vy)
+                ? vx > 0
+                  ? 'SWIPE_RIGHT'
+                  : 'SWIPE_LEFT'
+                : vy > 0
+                ? 'SWIPE_DOWN'
+                : 'SWIPE_UP';
+            dynamicConf = Number(Math.min(0.96, 0.68 + (speed - 0.85) * 0.25).toFixed(3));
+          }
         }
       }
     }

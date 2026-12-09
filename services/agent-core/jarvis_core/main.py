@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import sys
+import time
 from typing import Any
 
 from . import __version__
@@ -20,7 +21,8 @@ from .desktop.controller import DesktopController
 from .gesture.state_machine import GestureStateMachine
 from .remote import RemoteAccessGuard
 from .screen import ScreenIntelligenceAnalyzer
-from .security import compute_hmac, verify_hmac
+from .security import canonical_ipc_dumps, compute_hmac, verify_hmac
+from .security_audit import collect_profiler_snapshot, run_security_and_redteam_audit
 from .terminal import TerminalProcessManager
 from .vision.camera_manager import CameraLifecycleManager
 from .vision.landmarks import Landmark3D
@@ -40,6 +42,7 @@ def _normalize_json(val: Any) -> Any:
 class SidecarRuntime:
     def __init__(self, ipc_secret: bytes) -> None:
         self._secret = ipc_secret
+        self._started_at = time.monotonic()
         self._last_seq = 0
         self._emergency_stopped = False
         self._camera = CameraLifecycleManager()
@@ -67,13 +70,14 @@ class SidecarRuntime:
         if not isinstance(seq, int) or seq <= self._last_seq:
             return self._error_response(msg_id, "ERR_AUTH_INVALID", "Invalid or replayed sequence number")
 
-        canonical = json.dumps(
-            _normalize_json({"id": msg_id, "seq": seq, "method": method, "payload": payload}),
-            separators=(",", ":"),
-            sort_keys=True,
-            ensure_ascii=False,
+        canonical = canonical_ipc_dumps(
+            {"id": msg_id, "seq": seq, "method": method, "payload": payload}
         )
         if not isinstance(tag, str) or not verify_hmac(self._secret, canonical, tag):
+            sys.stderr.write(
+                f"[jarvis-sidecar] HMAC verification failed for method={method} seq={seq} id={msg_id}\n"
+            )
+            sys.stderr.flush()
             return self._error_response(msg_id, "ERR_AUTH_INVALID", "HMAC verification failed")
 
         self._last_seq = seq
@@ -107,6 +111,7 @@ class SidecarRuntime:
             self._emergency_stopped = True
             self._camera.stop()
             self._gesture_fsm.reset()
+            self._desktop.release_all_inputs()
             self._voice.stop_mic()
             halted_procs = self._terminal.cancel_all()
             return self._ok_response(
@@ -116,6 +121,7 @@ class SidecarRuntime:
                     "emergencyStopped": True,
                     "cameraActive": False,
                     "micActive": False,
+                    "inputsReleased": True,
                 },
             )
 
@@ -139,23 +145,53 @@ class SidecarRuntime:
                 return self._error_response(msg_id, "ERR_EMERGENCY_STOP_ACTIVE", str(exc))
 
         if method == "vision.stop_camera":
+            self._desktop.release_all_inputs()
+            self._gesture_fsm.reset()
             return self._ok_response(msg_id, self._camera.stop())
 
         if method == "vision.calibrate":
-            cal = self._camera.calibrate_from_landmarks(
-                raw_landmarks=payload.get("landmarks"),
-                mirrored=payload.get("mirrored"),
-                max_hands=payload.get("maxHands"),
-                min_detection_confidence=payload.get("minDetectionConfidence"),
-                min_tracking_confidence=payload.get("minTrackingConfidence"),
-                roi_padding=payload.get("roiPadding"),
-            )
-            return self._ok_response(msg_id, cal)
+            try:
+                frames = payload.get("frames")
+                if isinstance(frames, list) and len(frames) > 0:
+                    cal = self._camera.calibrate_from_frames(
+                        raw_frames=frames,
+                        confidences=payload.get("confidences"),
+                        mirrored=payload.get("mirrored"),
+                        max_hands=payload.get("maxHands"),
+                        min_detection_confidence=payload.get("minDetectionConfidence"),
+                        min_tracking_confidence=payload.get("minTrackingConfidence"),
+                        roi_padding=payload.get("roiPadding"),
+                        device_id=payload.get("deviceId"),
+                        device_label=payload.get("deviceLabel"),
+                        pointer_sensitivity=payload.get("pointerSensitivity"),
+                        target_monitor_id=payload.get("targetMonitorId"),
+                        global_desktop_control=payload.get("globalDesktopControl"),
+                        stabilization_window_frames=payload.get("stabilizationWindowFrames"),
+                    )
+                else:
+                    cal = self._camera.calibrate_from_landmarks(
+                        raw_landmarks=payload.get("landmarks"),
+                        mirrored=payload.get("mirrored"),
+                        max_hands=payload.get("maxHands"),
+                        min_detection_confidence=payload.get("minDetectionConfidence"),
+                        min_tracking_confidence=payload.get("minTrackingConfidence"),
+                        roi_padding=payload.get("roiPadding"),
+                        device_id=payload.get("deviceId"),
+                        device_label=payload.get("deviceLabel"),
+                        pointer_sensitivity=payload.get("pointerSensitivity"),
+                        target_monitor_id=payload.get("targetMonitorId"),
+                        global_desktop_control=payload.get("globalDesktopControl"),
+                        stabilization_window_frames=payload.get("stabilizationWindowFrames"),
+                    )
+                return self._ok_response(msg_id, cal)
+            except (ValueError, TypeError) as exc:
+                return self._error_response(msg_id, "ERR_VALIDATION_FAILED", str(exc))
 
         if method == "gesture.status":
             return self._ok_response(msg_id, self._gesture_fsm.status())
 
         if method == "gesture.reset":
+            self._desktop.release_all_inputs()
             self._gesture_fsm.reset()
             return self._ok_response(msg_id, self._gesture_fsm.status())
 
@@ -168,6 +204,9 @@ class SidecarRuntime:
                 cooldown_ms=payload.get("cooldownMs"),
                 pinch_threshold_ratio=payload.get("pinchThresholdRatio"),
                 cursor_smoothing_beta=payload.get("cursorSmoothingBeta"),
+                stabilization_window_frames=payload.get("stabilizationWindowFrames"),
+                hand_loss_grace_ms=payload.get("handLossGraceMs"),
+                drag_hold_ms=payload.get("dragHoldMs"),
             )
             return self._ok_response(msg_id, updated)
 
@@ -183,11 +222,33 @@ class SidecarRuntime:
                 emergency_stopped=self._emergency_stopped,
                 custom_templates=payload.get("customTemplates"),
                 action_overrides=payload.get("actionOverrides"),
+                tracking_confidence=float(payload.get("trackingConfidence", 1.0 if hands else 0.0)),
             )
             return self._ok_response(msg_id, res)
 
         if method == "desktop.status":
             return self._ok_response(msg_id, self._desktop.snapshot())
+
+        if method == "desktop.check_app":
+            app_name = str(payload.get("appName", "")).strip()
+            if not app_name:
+                return self._error_response(msg_id, "ERR_VALIDATION_FAILED", "appName is required.")
+            return self._ok_response(msg_id, self._desktop.check_app_installed(app_name))
+
+        if method == "desktop.web_search":
+            url = str(payload.get("url", "")).strip()
+            browser_name = payload.get("browserName")
+            try:
+                res = self._desktop.launch_browser_search(
+                    url=url,
+                    browser_name=str(browser_name) if browser_name else None,
+                    emergency_stopped=self._emergency_stopped,
+                )
+                return self._ok_response(msg_id, res)
+            except PermissionError as exc:
+                return self._error_response(msg_id, "ERR_EMERGENCY_STOP_ACTIVE", str(exc))
+            except ValueError as exc:
+                return self._error_response(msg_id, "ERR_VALIDATION_FAILED", str(exc))
 
         if method == "desktop.execute":
             action = str(payload.get("action", ""))
@@ -450,6 +511,42 @@ class SidecarRuntime:
             )
             return self._ok_response(msg_id, {"checks": checks})
 
+        if method == "companion.validate_audio":
+            try:
+                res = self._remote.validate_companion_audio(
+                    payload.get("route") or {},
+                    emergency_stopped=self._emergency_stopped,
+                )
+                return self._ok_response(msg_id, res)
+            except PermissionError as exc:
+                msg = str(exc)
+                code = (
+                    "ERR_EMERGENCY_STOP_ACTIVE"
+                    if "ERR_EMERGENCY_STOP_ACTIVE" in msg
+                    else "ERR_SECRET_DETECTED"
+                    if "ERR_SECRET_DETECTED" in msg
+                    else "ERR_PERMISSION_DENIED"
+                )
+                return self._error_response(msg_id, code, msg)
+            except ValueError as exc:
+                return self._error_response(msg_id, "ERR_VALIDATION_FAILED", str(exc))
+
+        if method == "companion.format_push_alert":
+            alert = self._remote.build_push_alert(payload.get("approval") or {})
+            return self._ok_response(msg_id, alert)
+
+        if method == "system.profile":
+            return self._ok_response(
+                msg_id,
+                collect_profiler_snapshot(started_at=self._started_at),
+            )
+
+        if method == "security.redteam_audit":
+            return self._ok_response(
+                msg_id,
+                run_security_and_redteam_audit(self._terminal),
+            )
+
         return self._error_response(
             msg_id,
             "ERR_PERMISSION_DENIED",
@@ -459,13 +556,13 @@ class SidecarRuntime:
     def _ok_response(self, msg_id: Any, result: dict[str, Any]) -> dict[str, Any]:
         normalized_result = _normalize_json(result)
         body = {"id": msg_id, "ok": True, "result": normalized_result}
-        canonical = json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+        canonical = canonical_ipc_dumps(body)
         body["hmac"] = compute_hmac(self._secret, canonical)
         return body
 
     def _error_response(self, msg_id: Any, code: str, message: str) -> dict[str, Any]:
         body = {"id": msg_id, "ok": False, "error": {"code": code, "message": message}}
-        canonical = json.dumps(_normalize_json(body), separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+        canonical = canonical_ipc_dumps(_normalize_json(body))
         body["hmac"] = compute_hmac(self._secret, canonical)
         return body
 

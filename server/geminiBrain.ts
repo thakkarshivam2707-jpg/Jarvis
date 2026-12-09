@@ -210,6 +210,12 @@ export function verifyToolExecutionResult(
   if (step.toolName === 'remote.status') {
     return { verified: Boolean(step.outputSummary), evidence: step.outputSummary ?? 'Phase 10 remote gateway status verified.' };
   }
+  if (step.toolName === 'companion.status') {
+    return { verified: Boolean(step.outputSummary), evidence: step.outputSummary ?? 'Phase 11 Android companion status and audio route verified.' };
+  }
+  if (step.toolName === 'system.release_audit') {
+    return { verified: Boolean(step.outputSummary), evidence: step.outputSummary ?? 'Phase 12 security audit and profiler verified.' };
+  }
   if (!afterSnap) {
     return { verified: false, evidence: 'No post-execution desktop snapshot available for verification.' };
   }
@@ -462,6 +468,23 @@ export async function transcribeVoiceAudioWithGemini(params: {
   return { transcript: normalized };
 }
 
+async function withVoiceTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+        if (typeof (timer as { unref?: () => void }).unref === 'function') {
+          (timer as { unref: () => void }).unref();
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function generateVoiceReplyWithGemini(params: {
   transcript: string;
   languageName: string;
@@ -471,21 +494,25 @@ export async function generateVoiceReplyWithGemini(params: {
   const ai = getStandardAi();
   const scanned = redactSecrets(params.transcript);
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: [
-      `Operator speech (${params.languageName} / ${params.languageCode}): "${scanned.sanitized}"`,
-      `Host telemetry context: ${params.contextSummary}`,
-    ].join('\n'),
-    config: {
-      systemInstruction: [
-        'You are JARVIS, a concise, responsive desktop operating assistant.',
-        'Reply naturally and directly to the operator in 1 to 3 spoken sentences.',
-        'Match the user language or Hinglish style if they spoke Hindi/Hinglish; otherwise respond in clear English.',
-        'Only reference real actions or host state given in the context; never pretend to have executed desktop/terminal commands that were not run.',
+  const response = await withVoiceTimeout(
+    ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: [
+        `Operator speech (${params.languageName} / ${params.languageCode}): "${scanned.sanitized}"`,
+        `Host telemetry context: ${params.contextSummary}`,
       ].join('\n'),
-    },
-  });
+      config: {
+        systemInstruction: [
+          'You are JARVIS, a concise, responsive desktop operating assistant.',
+          'Reply naturally and directly to the operator in 1 to 3 spoken sentences.',
+          'Match the user language or Hinglish style if they spoke Hindi/Hinglish; otherwise respond in clear English.',
+          'Only reference real actions or host state given in the context; never pretend to have executed desktop/terminal commands that were not run.',
+        ].join('\n'),
+      },
+    }),
+    7000,
+    'Gemini voice reply'
+  );
 
   const text = (response.text ?? '').trim();
   if (!text) {
@@ -503,27 +530,31 @@ export async function synthesizeVoiceSpeechWithGemini(params: {
   const safeText = redactSecrets(params.text).sanitized.slice(0, 480);
   if (!safeText.trim()) return null;
 
-  const response = await ttsAi.models.generateContent({
-    model: 'gemini-3.8-flash-lite-tts',
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            text: safeText,
+  const response = await withVoiceTimeout(
+    ttsAi.models.generateContent({
+      model: 'gemini-3.8-flash-lite-tts',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: safeText,
+            },
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: params.voiceName || 'Kore' },
           },
-        ],
-      },
-    ],
-    config: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: params.voiceName || 'Kore' },
         },
       },
-    },
-  });
+    }),
+    7000,
+    'Gemini TTS synthesis'
+  );
 
   const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
   if (!base64Audio) return null;

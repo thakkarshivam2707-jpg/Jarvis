@@ -24,6 +24,8 @@ const QUICK_PROMPTS = [
   'Check open windows on my screen',
   "Analyze what's happening on my screen",
   'Suggest automation workflows and inspect my saved memory',
+  'Check Android companion audio route and push alerts',
+  'Run Phase 12 security audit and profiler check',
   'Move that window over there',
   'Run powershell git status',
 ];
@@ -562,7 +564,7 @@ export function AIAssistantPage() {
                   <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-200">Tier {tool.riskTier}</td>
                   <td className="py-2.5 pr-4 font-mono text-slate-200">{tool.defaultDecision}</td>
                   <td className="py-2.5 font-mono">
-                    {tool.availableInPhase > (status?.phase ?? 10) ? (
+                    {tool.availableInPhase > (status?.phase ?? 11) ? (
                       <span className="inline-flex items-center gap-1 text-amber-300">
                         <Lock className="w-3 h-3" /> Locked (Phase {tool.availableInPhase})
                       </span>

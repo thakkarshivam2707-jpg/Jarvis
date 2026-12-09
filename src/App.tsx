@@ -1,4 +1,5 @@
 import { PAGE_MANIFEST } from '../packages/shared-contracts/src/index';
+import { AndroidCompanionPanel } from './components/AndroidCompanionPanel';
 import { DesktopShell } from './components/DesktopShell';
 import { AIAssistantPage } from './pages/AIAssistantPage';
 import { AutomationStudioPage } from './pages/AutomationStudioPage';
@@ -59,12 +60,22 @@ function JarvisRouter() {
   return <ModuleGatePage item={item} />;
 }
 
+function AppContent() {
+  const { mobileCompanionMode } = useJarvis();
+  if (mobileCompanionMode) {
+    return <AndroidCompanionPanel standalone />;
+  }
+  return (
+    <DesktopShell>
+      <JarvisRouter />
+    </DesktopShell>
+  );
+}
+
 export default function App() {
   return (
     <JarvisProvider>
-      <DesktopShell>
-        <JarvisRouter />
-      </DesktopShell>
+      <AppContent />
     </JarvisProvider>
   );
 }

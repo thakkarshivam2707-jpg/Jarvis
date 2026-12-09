@@ -142,12 +142,26 @@ def _match_app_executable(prompt_lower: str, allowed_apps: list[dict[str, Any]])
         "vs code": "code.exe",
         "vscode": "code.exe",
         "notepad": "notepad.exe",
+        "notped": "notepad.exe",
+        "notpad": "notepad.exe",
         "file explorer": "explorer.exe",
         "explorer": "explorer.exe",
+        "google chrome": "chrome.exe",
+        "chrome": "chrome.exe",
+        "brave browser": "brave.exe",
+        "brave": "brave.exe",
+        "mozilla firefox": "firefox.exe",
+        "firefox": "firefox.exe",
+        "opera browser": "opera.exe",
+        "opera": "opera.exe",
         "microsoft edge": "msedge.exe",
         "edge": "msedge.exe",
         "windows terminal": "wt.exe",
         "terminal": "wt.exe",
+        "calculator": "calc.exe",
+        "calc": "calc.exe",
+        "paint": "mspaint.exe",
+        "browser": "msedge.exe",
     }
     for label, exe in synonyms.items():
         if label in prompt_lower:
@@ -634,6 +648,36 @@ def build_local_plan(
             )
         )
         summary = "Planned read-only inspection of Phase 10 Secure Remote Access gateway status."
+
+    # 9d. Android Companion Status & Audio Route Inspection (Phase 11)
+    elif any(phrase in prompt_lower for phrase in ("android companion", "companion app", "phone audio", "headset route", "push alerts")):
+        intent = "COMPANION_STATUS_INSPECT"
+        steps.append(
+            _make_step(
+                "step_1",
+                "Inspect Android Companion & Audio Route",
+                "companion.status",
+                {},
+                [],
+                "Inspect paired Android companion devices, Bluetooth/phone audio routing, and push approval alert queue.",
+            )
+        )
+        summary = "Planned read-only inspection of Phase 11 Android Companion status, audio routing, and push alerts."
+
+    # 9e. Phase 12 Security Audit, Red-Team & Release Profiler
+    elif any(phrase in prompt_lower for phrase in ("security audit", "release readiness", "red team", "profiler", "performance profile", "phase 12")):
+        intent = "RELEASE_SECURITY_AUDIT"
+        steps.append(
+            _make_step(
+                "step_1",
+                "Run Phase 12 Red-Team Audit & Profiler",
+                "system.release_audit",
+                {},
+                [],
+                "Run red-team security suite, profiler metrics, and release readiness verification.",
+            )
+        )
+        summary = "Planned Phase 12 security audit, profiler check, and release readiness verification."
 
     # 10. System/screen context inspection (safe read-only)
     else:

@@ -3,10 +3,12 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ExternalLink,
   Lock,
   Mic,
   MicOff,
   OctagonAlert,
+  PictureInPicture2,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -31,6 +33,16 @@ export function DashboardPage() {
     voiceDetection,
     voiceNotice,
     voiceError,
+    voiceEnrolling,
+    voiceEnrollProgress,
+    lastVoiceMatchScore,
+    pendingBrowserPrompt,
+    confirmBrowserFallback,
+    lastSearchUrl,
+    popoutHudOpen,
+    openPopoutVoiceHud,
+    closePopoutVoiceHud,
+    enrollMyVoice,
     loading,
     error,
     refreshAll,
@@ -82,7 +94,7 @@ export function DashboardPage() {
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
           <div className="space-y-2">
             <div className="flex items-center gap-3 text-xs text-slate-400">
-              <span>Phase 10 Secure Remote Access</span>
+              <span>Phase 12 · Release v1.0.0</span>
               <span aria-hidden="true">·</span>
               <span>Local-First Security Host</span>
               <span aria-hidden="true">·</span>
@@ -96,7 +108,7 @@ export function DashboardPage() {
             <p className="text-sm text-slate-300 max-w-2xl leading-relaxed">
               {stopped
                 ? `All autonomous planners, remote gateways, workflow runners, voice capture, gesture outputs, terminal runners, screen intelligence, and sidecar loops are locked. Reason: ${status?.emergencyStopReason ?? 'Manual halt'}.`
-                : 'Desktop shell, authenticated Python sidecar, MediaPipe vision, 5-state gesture engine, desktop control, multilingual voice, DAG AI brain, Terminal Control, Screen Intelligence, Automation Studio, Memory Vault, and Secure Remote Access are active.'}
+                : 'Desktop shell, authenticated Python sidecar, MediaPipe vision, 5-state gesture engine, desktop control, multilingual voice, DAG AI brain, Terminal Control, Screen Intelligence, Automation Studio, Memory Vault, Secure Remote Access, Android Companion, and Release Security Audit are active.'}
             </p>
           </div>
 
@@ -287,6 +299,35 @@ export function DashboardPage() {
               </>
             )}
 
+            <button
+              type="button"
+              disabled={stopped || voiceEnrolling}
+              onClick={() => void enrollMyVoice().catch(() => undefined)}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-slate-200 text-xs font-medium disabled:opacity-40 whitespace-nowrap"
+            >
+              <Mic className="w-3.5 h-3.5 text-cyan-400" />
+              {voiceEnrolling
+                ? `Enrolling ${Math.round(voiceEnrollProgress * 100)}%`
+                : voiceConfig.speakerProfile
+                ? 'Re-Enroll Voice'
+                : 'Enroll Voice'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (popoutHudOpen) {
+                  closePopoutVoiceHud();
+                } else {
+                  void openPopoutVoiceHud();
+                }
+              }}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-slate-200 text-xs font-medium whitespace-nowrap"
+            >
+              <PictureInPicture2 className="w-3.5 h-3.5 text-cyan-400" />
+              {popoutHudOpen ? 'Close Voice Popout' : 'Popout Voice HUD'}
+            </button>
+
             {voiceSpeaking && (
               <button
                 type="button"
@@ -312,6 +353,43 @@ export function DashboardPage() {
           </div>
         )}
 
+        {pendingBrowserPrompt && (
+          <div className="p-3 rounded-lg border border-amber-400/35 bg-amber-500/10 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <span className="text-amber-200">
+              <strong>{pendingBrowserPrompt.browserName}</strong> is not installed. Search{' '}
+              <span className="font-mono text-white">&quot;{pendingBrowserPrompt.query}&quot;</span> in default browser?
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void confirmBrowserFallback('CONFIRM')}
+                className="px-3 py-1.5 rounded-lg bg-cyan-500/20 border border-cyan-400/40 text-cyan-100 font-medium hover:bg-cyan-500/30 whitespace-nowrap"
+              >
+                Use Default Browser
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmBrowserFallback('CANCEL')}
+                className="px-3 py-1.5 rounded-lg border border-white/15 bg-white/5 text-slate-300 hover:bg-white/10 whitespace-nowrap"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {lastSearchUrl && (
+          <a
+            href={lastSearchUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-cyan-400/30 bg-cyan-950/30 text-xs font-mono text-cyan-200 hover:bg-cyan-950/50 transition-colors"
+          >
+            <span>Open Search Tab: {lastSearchUrl}</span>
+            <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+          </a>
+        )}
+
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
           {/* Live Audio & VAD Telemetry */}
           <div className="space-y-3 text-xs">
@@ -327,9 +405,14 @@ export function DashboardPage() {
                 style={{ width: `${Math.min(100, Math.round(voiceRms * 500))}%` }}
               />
             </div>
-            <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 font-mono tabular-nums">
               <span>Input: {voiceConfig.inputDeviceLabel}</span>
-              <span>Speed: {voiceConfig.speakingSpeed.toFixed(1)}x</span>
+              <span>
+                Speed: {voiceConfig.speakingSpeed.toFixed(1)}x
+                {voiceConfig.speakerProfile
+                  ? ` · Voiceprint ${lastVoiceMatchScore !== null ? `${Math.round(lastVoiceMatchScore * 100)}%` : 'Enrolled'}`
+                  : ''}
+              </span>
             </div>
             <div className="text-xs text-slate-300 pt-1">
               Live Transcript:{' '}

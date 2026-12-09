@@ -71,6 +71,38 @@ class DesktopControllerTests(unittest.TestCase):
                 emergency_stopped=False,
             )
 
+    def test_scroll_scaling_browser_check_and_url_guard(self) -> None:
+        from jarvis_core.brain.planner import _match_app_executable
+
+        self.assertEqual(_match_app_executable("open notped please", []), "notepad.exe")
+        self.assertEqual(_match_app_executable("open chrome", []), "chrome.exe")
+
+        ctrl = DesktopController()
+        snap_norm = ctrl.execute_action(
+            "mouse.scroll",
+            {"deltaY": 0.025, "deltaX": 0.0},
+            allowed_executables=[],
+            emergency_stopped=False,
+        )
+        self.assertIn("dy=-35", snap_norm["lastActionResult"] or "")
+
+        snap_wheel = ctrl.execute_action(
+            "mouse.scroll",
+            {"deltaY": -120, "deltaX": 0},
+            allowed_executables=[],
+            emergency_stopped=False,
+        )
+        self.assertIn("dy=-120", snap_wheel["lastActionResult"] or "")
+
+        missing = ctrl.check_app_installed("non_existent_browser_xyz")
+        self.assertFalse(missing["installed"])
+
+        res = ctrl.launch_browser_search("https://www.google.com/search?q=jarvis", "non_existent_browser_xyz", False)
+        self.assertFalse(res["installed"])
+
+        with self.assertRaises(ValueError):
+            ctrl.launch_browser_search("javascript:alert(1)", None, False)
+
 
 if __name__ == "__main__":
     unittest.main()

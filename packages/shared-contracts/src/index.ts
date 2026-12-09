@@ -66,8 +66,8 @@ export const PAGE_MANIFEST: readonly PageManifestItem[] = [
     label: 'Gesture Studio',
     section: 'Perception',
     enabledInPhase: 3,
-    summary: '5-state gesture FSM (IDLE to RELEASED), confidence thresholds, debouncing, and custom mappings.',
-    phaseDeliverables: ['Static & dynamic classifiers', 'Cooldown & anti-jitter smoothing', 'Gesture sandbox'],
+    summary: '7-state gesture FSM (IDLE to RELEASED), temporal validation, cooldowns, and conflict-free mappings.',
+    phaseDeliverables: ['7-state stabilized FSM', 'Hold-pinch drag & right click', '11-stage pipeline diagnostics'],
   },
   {
     id: 'desktop-control',
@@ -155,6 +155,9 @@ export const SidecarHealthSchema = z.object({
   lastHandshakeAt: z.string().nullable(),
   emergencyStopped: z.boolean(),
   pythonVersion: z.string().nullable(),
+  hmacKeyId: z.string().nullable().optional().default(null),
+  hmacVerificationOk: z.boolean().optional().default(false),
+  lastHmacError: z.string().nullable().optional().default(null),
 });
 export type SidecarHealth = z.infer<typeof SidecarHealthSchema>;
 
@@ -199,6 +202,14 @@ export const VisionCalibrationProfileSchema = z.object({
   neutralPalmSpan: z.number().min(0.02).max(0.8),
   roiPadding: z.number().min(0).max(0.25),
   calibratedAt: z.string().nullable(),
+  deviceId: z.string().max(160).optional().default('default'),
+  deviceLabel: z.string().max(160).optional().default('Local Webcam'),
+  pointerSensitivity: z.number().min(0.4).max(3.0).optional().default(1.25),
+  targetMonitorId: z.string().max(64).optional().default('primary'),
+  globalDesktopControl: z.boolean().optional().default(true),
+  stabilizationWindowFrames: z.number().int().min(1).max(12).optional().default(3),
+  calibrationSampleCount: z.number().int().nonnegative().optional().default(0),
+  calibrationVariance: z.number().nonnegative().optional().default(0),
 });
 export type VisionCalibrationProfile = z.infer<typeof VisionCalibrationProfileSchema>;
 
@@ -210,6 +221,14 @@ export const DEFAULT_VISION_CALIBRATION: VisionCalibrationProfile = {
   neutralPalmSpan: 0.18,
   roiPadding: 0.06,
   calibratedAt: null,
+  deviceId: 'default',
+  deviceLabel: 'Local Webcam',
+  pointerSensitivity: 1.25,
+  targetMonitorId: 'primary',
+  globalDesktopControl: true,
+  stabilizationWindowFrames: 3,
+  calibrationSampleCount: 0,
+  calibrationVariance: 0,
 };
 
 export const CameraLifecycleRequestSchema = z.object({
@@ -222,8 +241,10 @@ export type CameraLifecycleRequest = z.infer<typeof CameraLifecycleRequestSchema
 export const GestureStateSchema = z.enum([
   'IDLE',
   'DETECTED',
+  'RECOGNIZING',
   'ACTIVATED',
   'EXECUTING',
+  'COOLDOWN',
   'RELEASED',
 ]);
 export type GestureState = z.infer<typeof GestureStateSchema>;
@@ -284,6 +305,9 @@ export const GestureEngineConfigSchema = z.object({
   cooldownMs: z.number().int().min(0).max(3000),
   pinchThresholdRatio: z.number().min(0.12).max(0.65),
   cursorSmoothingBeta: z.number().min(0.01).max(1),
+  stabilizationWindowFrames: z.number().int().min(1).max(12).optional().default(3),
+  handLossGraceMs: z.number().int().min(0).max(500).optional().default(140),
+  dragHoldMs: z.number().int().min(120).max(1200).optional().default(280),
 });
 export type GestureEngineConfig = z.infer<typeof GestureEngineConfigSchema>;
 
@@ -295,7 +319,12 @@ export const DEFAULT_GESTURE_CONFIG: GestureEngineConfig = {
   cooldownMs: 350,
   pinchThresholdRatio: 0.34,
   cursorSmoothingBeta: 0.25,
+  stabilizationWindowFrames: 3,
+  handLossGraceMs: 140,
+  dragHoldMs: 280,
 };
+
+export type ActionExecutionStatus = 'IDLE' | 'AUTHORIZED' | 'EXECUTED' | 'REJECTED';
 
 export interface GestureEvaluationSnapshot {
   state: GestureState;
@@ -303,6 +332,14 @@ export interface GestureEvaluationSnapshot {
   activeGesture: string | null;
   mappedAction: GestureActionId | null;
   confidence: number;
+  trackingConfidence?: number;
+  gestureConfidence?: number;
+  activationSeq?: number;
+  dragActive?: boolean;
+  shouldReleaseHeldInput?: boolean;
+  actionExecutionStatus?: ActionExecutionStatus;
+  rejectionReason?: string | null;
+  consecutiveValidFrames?: number;
   pausedByClutch: boolean;
   cursor: { x: number; y: number } | null;
   scrollDelta: { dx: number; dy: number } | null;
@@ -310,6 +347,35 @@ export interface GestureEvaluationSnapshot {
   debounceProgress: number;
   cooldownRemainingMs: number;
   timestampMs: number;
+}
+
+export type PipelineStageName =
+  | 'CAMERA_CAPTURE'
+  | 'HAND_DETECTION'
+  | 'LANDMARK_EXTRACTION'
+  | 'LANDMARK_NORMALIZATION'
+  | 'FINGER_EXTENSION'
+  | 'GESTURE_CLASSIFICATION'
+  | 'STATE_MACHINE'
+  | 'ACTION_MAPPING'
+  | 'AUTHORIZATION'
+  | 'WINDOWS_EXECUTION'
+  | 'EXECUTION_VERIFICATION';
+
+export interface PipelineDiagnosticEntry {
+  id: string;
+  timestamp: string;
+  stage: PipelineStageName;
+  handId: string;
+  trackingConfidence: number;
+  landmarkValidity: boolean;
+  recognizedGesture: string | null;
+  gestureConfidence: number;
+  fsmState: GestureState;
+  actionRequested: string | null;
+  decision: 'ACCEPTED' | 'REJECTED' | 'INFO';
+  rejectionReason: string | null;
+  executionResult: string | null;
 }
 
 export const MonitorInfoSchema = z.object({
@@ -363,6 +429,8 @@ export type AllowedApp = z.infer<typeof AllowedAppSchema>;
 
 export const DesktopActionTypeSchema = z.enum([
   'mouse.move',
+  'mouse.down',
+  'mouse.up',
   'mouse.click',
   'mouse.double_click',
   'mouse.right_click',
@@ -431,6 +499,17 @@ export const VoiceLanguageCodeSchema = z.enum([
 ]);
 export type VoiceLanguageCode = z.infer<typeof VoiceLanguageCodeSchema>;
 
+export const VoiceSpeakerProfileSchema = z.object({
+  ownerLabel: z.string().trim().min(1).max(80).default('Primary User'),
+  enrolledAt: z.string(),
+  samplePhrase: z.string().trim().min(1).max(160),
+  pitchHz: z.number().min(50).max(500),
+  spectralCentroidHz: z.number().min(100).max(8000),
+  bandProfile: z.array(z.number().min(0).max(1)).min(4).max(16),
+  similarityThreshold: z.number().min(0.45).max(0.95).default(0.72),
+});
+export type VoiceSpeakerProfile = z.infer<typeof VoiceSpeakerProfileSchema>;
+
 export const VoiceConfigSchema = z.object({
   wakeWordEnabled: z.boolean(),
   wakeWordPhrase: z.string().trim().min(2).max(40),
@@ -448,6 +527,11 @@ export const VoiceConfigSchema = z.object({
   inputDeviceLabel: z.string().max(160),
   outputDeviceId: z.string().max(160),
   outputDeviceLabel: z.string().max(160),
+  autoStartWakeListening: z.boolean().default(true),
+  requireSpeakerMatch: z.boolean().default(false),
+  speakerProfile: VoiceSpeakerProfileSchema.nullable().default(null),
+  wakePopoutOnDetect: z.boolean().default(true),
+  floatingHudVoiceOnly: z.boolean().default(false),
 });
 export type VoiceConfig = z.infer<typeof VoiceConfigSchema>;
 
@@ -468,6 +552,11 @@ export const DEFAULT_VOICE_CONFIG: VoiceConfig = {
   inputDeviceLabel: 'System Default Microphone',
   outputDeviceId: 'default',
   outputDeviceLabel: 'System Default Output',
+  autoStartWakeListening: true,
+  requireSpeakerMatch: false,
+  speakerProfile: null,
+  wakePopoutOnDetect: true,
+  floatingHudVoiceOnly: false,
 };
 
 export interface LanguageCapability {
@@ -502,6 +591,16 @@ export interface VoiceTranscribeResponse {
   provider: 'gemini-3.5-transcribe' | 'empty';
 }
 
+export interface BrowserConfirmationPrompt {
+  id: string;
+  message: string;
+  confirmLabel: string;
+  cancelLabel: string;
+  fallbackUrl: string;
+  browserName: string;
+  query: string;
+}
+
 export interface VoiceTurnResponse {
   detection: VoiceDetectResult;
   replyText: string;
@@ -513,11 +612,17 @@ export interface VoiceTurnResponse {
     | 'PLAN_EXECUTED'
     | 'APPROVAL_QUEUED'
     | 'BLOCKED'
-    | 'WAKE_WORD_IGNORED';
+    | 'WAKE_WORD_IGNORED'
+    | 'WAKE_ACK'
+    | 'CONFIRM_REQUIRED'
+    | 'WEB_SEARCH_READY';
   navigateTo: PageId | null;
   plan: AiPlan | null;
   audioBase64?: string | null;
   audioMimeType?: string | null;
+  wakeTriggered?: boolean;
+  clientOpenUrl?: string | null;
+  confirmationPrompt?: BrowserConfirmationPrompt | null;
 }
 
 export interface VoiceCapabilityMatrix {
@@ -1005,6 +1110,7 @@ export interface RemotePairingTicket {
   createdAt: string;
   expiresAt: string;
   consumed: boolean;
+  companionUri: string;
 }
 
 export const RemotePairCompleteSchema = z.object({
@@ -1076,6 +1182,8 @@ export const RemoteCommandRequestSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('voice.command'),
     transcript: z.string().trim().min(1).max(1000),
+    speakAudio: z.boolean().optional(),
+    mode: z.enum(['WAKE_WORD', 'PUSH_TO_TALK']).optional(),
   }),
   z.object({
     type: z.literal('approvals.decide'),
@@ -1113,6 +1221,63 @@ export interface RemoteGatewayStatus {
   lastAuditChecks: RemotePostureCheck[];
 }
 
+export const CompanionAudioRouteModeSchema = z.enum([
+  'HOST_DEFAULT',
+  'PHONE_SPEAKER',
+  'PHONE_EARPIECE',
+  'BLUETOOTH_HEADSET',
+]);
+export type CompanionAudioRouteMode = z.infer<typeof CompanionAudioRouteModeSchema>;
+
+export const CompanionAudioRouteInputSchema = z.object({
+  mode: CompanionAudioRouteModeSchema,
+  headsetLabel: z.string().trim().max(80).default('Phone Audio Endpoint'),
+  deviceId: z.string().trim().max(80).nullable().default(null),
+  micRelayEnabled: z.boolean().default(true),
+  ttsPlaybackOnPhone: z.boolean().default(true),
+});
+export type CompanionAudioRouteInput = z.infer<typeof CompanionAudioRouteInputSchema>;
+
+export interface CompanionAudioRoute extends CompanionAudioRouteInput {
+  updatedAt: string;
+}
+
+export const DEFAULT_COMPANION_AUDIO_ROUTE: CompanionAudioRoute = {
+  mode: 'HOST_DEFAULT',
+  headsetLabel: 'Host Default Audio',
+  deviceId: null,
+  micRelayEnabled: false,
+  ttsPlaybackOnPhone: false,
+  updatedAt: new Date(0).toISOString(),
+};
+
+export interface CompanionPushAlert {
+  id: string;
+  approvalId: string;
+  requestType: ApprovalRequest['requestType'];
+  scope: string;
+  target: string;
+  rationale: string;
+  status: ApprovalRequest['status'];
+  createdAt: string;
+  expiresAt: string;
+  acknowledgedByDeviceIds: string[];
+}
+
+export interface CompanionSseEvent {
+  type:
+    | 'connected'
+    | 'approval.created'
+    | 'approval.updated'
+    | 'emergency.stop'
+    | 'emergency.reset'
+    | 'session.revoked'
+    | 'device.revoked'
+    | 'audio.route_changed';
+  timestamp: string;
+  payload: Record<string, unknown>;
+}
+
 export const SystemStatusSchema = z.object({
   phase: z.number().int().min(1),
   runtimeEnvironment: z.enum(['windows-tauri-host', 'web-host-bridge']),
@@ -1129,6 +1294,63 @@ export const SystemStatusSchema = z.object({
   auditChainValid: z.boolean(),
 });
 export type SystemStatus = z.infer<typeof SystemStatusSchema>;
+
+export interface ProfilerSnapshot {
+  collectedAt: string;
+  nodeHeapUsedMb: number;
+  nodeHeapTotalMb: number;
+  nodeRssMb: number;
+  pythonRssMb: number | null;
+  pythonPid: number | null;
+  sidecarLatencyMs: number;
+  eventLoopLagMs: number;
+  uptimeSec: number;
+  auditEntriesCount: number;
+  workflowsCount: number;
+  memoryItemsCount: number;
+}
+
+export interface SecurityAuditCheck {
+  id: string;
+  category: 'OWASP' | 'PROMPT_INJECTION' | 'PERMISSION_BOUNDARY' | 'DEPENDENCY' | 'CRYPTO_TRANSPORT';
+  title: string;
+  passed: boolean;
+  severity: 'HIGH' | 'MEDIUM' | 'INFO';
+  detail: string;
+}
+
+export interface SecurityAuditReport {
+  id: string;
+  runAt: string;
+  overallPassed: boolean;
+  passedCount: number;
+  totalCount: number;
+  redTeamVectorsTested: number;
+  dependencySummary: {
+    nodeDependenciesCount: number;
+    lockfilePresent: boolean;
+    pythonStdlibFootprint: boolean;
+    hardcodedSecretsDetected: number;
+  };
+  checks: SecurityAuditCheck[];
+}
+
+export interface ReleaseReadinessChecklist {
+  version: string;
+  phase: number;
+  tauriConfigured: boolean;
+  nsisAndMsiTargetsReady: boolean;
+  updaterEd25519Configured: boolean;
+  androidCompanionScaffoldReady: boolean;
+  auditChainValid: boolean;
+  securityAuditPassed: boolean | null;
+  lastBackupFile: string | null;
+  artifacts: Array<{
+    name: string;
+    path: string;
+    verified: boolean;
+  }>;
+}
 
 export const PermissionPolicyInputSchema = z.object({
   scope: z.string().trim().min(3).max(80).regex(/^[a-z0-9._-]+$/),
@@ -1221,3 +1443,6 @@ export function redactSecrets(input: string): { sanitized: string; redactedCount
     matchedTypes: Array.from(matchedTypes),
   };
 }
+
+export * from './ipcCanonical.ts';
+

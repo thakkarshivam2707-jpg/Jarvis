@@ -4,6 +4,24 @@ All notable changes to the JARVIS Desktop Operating Agent will be documented in 
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.0-phase12] - 2026-12-09
+
+### Added
+- Implemented Phase 12 Python profiler & red-team adversarial test runner (`services/agent-core/jarvis_core/security_audit.py`) testing prompt-injection isolation, secret DLP scrubbing, terminal CWD confinement (`/etc`), and SSRF/insecure gateway blocking via `system.profile` and `security.redteam_audit` RPCs.
+- Added `system.release_audit` (`availableInPhase: 12`) to AI Brain `ToolRegistry`, `planner.py`, and `verifyToolExecutionResult` (`server/geminiBrain.ts`).
+- Implemented Host Bridge profiler (`GET /api/system/profiler`), full OWASP/red-team audit (`POST /api/security/audit`), path-confined DLP-scrubbed state backup snapshots (`POST /api/system/backup`), and release readiness verification (`GET /api/release/readiness`) in `server/hostEngine.ts` + `server.ts`, bumping `phase: 12`.
+- Upgraded `SecurityCenterPage` (`src/pages/SecurityCenterPage.tsx`), `JarvisContext`, `ipcClient`, `DesktopShell`, `DashboardPage`, `FloatingHud`, and `AIAssistantPage` with live Node/Python profiler telemetry, audit runner table, backup snapshot exporter, and release packaging checklist.
+- Updated `src-tauri/tauri.conf.json` and `package.json` to `1.0.0` with `["nsis", "msi"]` Windows installer targets and Ed25519 signed auto-updater configuration; added `docs/USER_MANUAL.md`, `docs/phases/PHASE_12.md`, `services/agent-core/tests/test_release_security.py`, and `tests/phase12.release_security.test.ts`.
+
+## [0.12.0-phase11] - 2026-12-09
+
+### Added
+- Implemented Phase 11 Android Companion push notification alert queue, DLP-scrubbed alert formatting (`companion.format_push_alert`), Bluetooth/phone audio routing guardrails (`companion.validate_audio`), and `companion.status` (`availableInPhase: 11`) in Python (`services/agent-core/jarvis_core/remote/gateway.py`, `brain/tools.py`, `brain/planner.py`).
+- Added `jarvis://pair?...` deep-link companion URIs, real-time Bearer-authenticated Server-Sent Events (`/api/remote/companion/events`), companion alert & audio route APIs (`/api/remote/companion/notifications/*`, `/api/remote/companion/audio-route`), and remote `voice.command` spoken reply routing in `server/hostEngine.ts` + `server.ts`.
+- Created native Kotlin + Jetpack Compose Android Companion project (`apps/android-companion/`) with hardware `AndroidKeyStore` Ed25519 key custody, Bluetooth HFP / speaker / earpiece audio router, high-priority notification channel, TLS-only OkHttp + SSE client, and touch-first Material 3 UI.
+- Built interactive web `AndroidCompanionPanel` & `PairingUriCard` with standalone `?companion=1` mobile mode, deterministic pairing SVG matrix, live SSE alerts, Push-to-Talk & TTS audio routing, and updated Phase 11 indicators across `DesktopShell`, `DashboardPage`, `FloatingHud`, `AIAssistantPage`, `RemoteAccessPage`, and `App`.
+- Added Python `unittest` & Vitest Phase 11 test coverage (`tests/phase11.android_companion.test.ts`) and `docs/phases/PHASE_11.md`.
+
 ## [0.11.0-phase10] - 2026-12-08
 
 ### Added

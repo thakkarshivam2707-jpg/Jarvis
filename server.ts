@@ -32,11 +32,11 @@ async function startServer(): Promise<void> {
   app.use(express.json({ limit: '6mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, phase: 10 });
+    res.json({ ok: true, phase: 12 });
   });
 
   app.get('/healthz', (_req, res) => {
-    res.json({ ok: true, phase: 10 });
+    res.json({ ok: true, phase: 12 });
   });
 
   // Same-origin local session handshake (held strictly in JS memory on the client)
@@ -518,6 +518,47 @@ async function startServer(): Promise<void> {
       res.status(status).json({
         code: message.split(':')[0] || 'ERR_VOICE_RESPONSE_FAILED',
         message,
+      });
+    }
+  });
+
+  app.post('/api/voice/confirm-fallback', requireLocalAuth, async (req, res) => {
+    const parsed = z
+      .object({
+        decision: z.enum(['CONFIRM', 'CANCEL']),
+        speakAudio: z.boolean().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ code: 'ERR_VALIDATION_FAILED', message: 'Decision must be CONFIRM or CANCEL.' });
+      return;
+    }
+    try {
+      const result = await hostEngine.confirmPendingBrowserSearch(
+        parsed.data.decision,
+        Boolean(parsed.data.speakAudio)
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        code: 'ERR_VOICE_CONFIRM_FAILED',
+        message: err instanceof Error ? err.message : 'Failed to process confirmation.',
+      });
+    }
+  });
+
+  app.post('/api/desktop/check-app', requireLocalAuth, async (req, res) => {
+    const parsed = z.object({ appName: z.string().trim().min(1).max(120) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ code: 'ERR_VALIDATION_FAILED', message: 'appName is required.' });
+      return;
+    }
+    try {
+      res.json(await hostEngine.checkDesktopAppInstalled(parsed.data.appName));
+    } catch (err) {
+      res.status(503).json({
+        code: 'ERR_SIDECAR_UNAVAILABLE',
+        message: err instanceof Error ? err.message : 'Sidecar unavailable.',
       });
     }
   });
@@ -1099,6 +1140,149 @@ async function startServer(): Promise<void> {
     } catch (err) {
       handleRemoteError(res, err);
     }
+  });
+
+  // ==================== Phase 11: Android Companion Push Alerts & Audio Routing ====================
+
+  const authenticateCompanionOrLocal = (
+    req: Request,
+    res: Response
+  ): { actor: string; deviceId: string } | null => {
+    const auth = req.headers.authorization;
+    const rawToken = auth?.startsWith('Bearer ') ? auth.slice('Bearer '.length).trim() : '';
+    if (!rawToken) {
+      res.status(401).json({ code: 'ERR_AUTH_INVALID', message: 'Missing bearer token.' });
+      return null;
+    }
+    if (rawToken.startsWith('jrem_')) {
+      try {
+        const { device } = hostEngine.authenticateCompanionBearer(rawToken, 'status.read');
+        return { actor: `remote:${device.deviceName}`, deviceId: device.id };
+      } catch (err) {
+        handleRemoteError(res, err);
+        return null;
+      }
+    }
+    const a = Buffer.from(rawToken, 'utf8');
+    const b = Buffer.from(sessionToken, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).json({ code: 'ERR_AUTH_INVALID', message: 'Invalid host session token.' });
+      return null;
+    }
+    return { actor: 'user:ui', deviceId: 'host-ui' };
+  };
+
+  app.get('/api/remote/companion/notifications', (req, res) => {
+    const caller = authenticateCompanionOrLocal(req, res);
+    if (!caller) return;
+    res.json(hostEngine.listCompanionAlerts());
+  });
+
+  app.post('/api/remote/companion/notifications/:id/ack', (req, res) => {
+    const caller = authenticateCompanionOrLocal(req, res);
+    if (!caller) return;
+    const id = String(req.params.id ?? '');
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+      res.status(400).json({ code: 'ERR_VALIDATION_FAILED', message: 'Invalid alert ID.' });
+      return;
+    }
+    try {
+      res.json(hostEngine.acknowledgeCompanionAlert(id, caller.deviceId));
+    } catch (err) {
+      res.status(404).json({
+        code: 'ERR_VALIDATION_FAILED',
+        message: err instanceof Error ? err.message : 'Companion alert not found.',
+      });
+    }
+  });
+
+  app.get('/api/remote/companion/audio-route', (req, res) => {
+    const caller = authenticateCompanionOrLocal(req, res);
+    if (!caller) return;
+    res.json(hostEngine.getCompanionAudioRoute());
+  });
+
+  app.put('/api/remote/companion/audio-route', async (req, res) => {
+    const caller = authenticateCompanionOrLocal(req, res);
+    if (!caller) return;
+    try {
+      res.json(await hostEngine.updateCompanionAudioRoute(req.body, caller.actor));
+    } catch (err) {
+      handleRemoteError(res, err);
+    }
+  });
+
+  app.get('/api/remote/companion/events', (req, res) => {
+    const caller = authenticateCompanionOrLocal(req, res);
+    if (!caller) return;
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const writeEvent = (evt: unknown) => {
+      res.write(`data: ${JSON.stringify(evt)}\n\n`);
+    };
+
+    writeEvent({
+      type: 'connected',
+      timestamp: new Date().toISOString(),
+      payload: {
+        actor: caller.actor,
+        pendingAlerts: hostEngine.listCompanionAlerts().filter((a) => a.status === 'PENDING').length,
+        audioRoute: hostEngine.getCompanionAudioRoute(),
+      },
+    });
+
+    const unsubscribe = hostEngine.subscribeCompanionEvents(writeEvent);
+    const keepalive = setInterval(() => {
+      res.write(': keepalive\n\n');
+    }, 20_000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      unsubscribe();
+      res.end();
+    });
+  });
+
+  // Phase 12: Profiler, Red-Team Security Audit, Backup Snapshot & Release Readiness
+  app.get('/api/system/profiler', requireLocalAuth, async (_req, res) => {
+    try {
+      res.json(await hostEngine.getProfilerSnapshot());
+    } catch (err) {
+      res.status(500).json({
+        code: 'ERR_PROFILER_FAILED',
+        message: err instanceof Error ? err.message : 'Unable to collect profiler telemetry.',
+      });
+    }
+  });
+
+  app.post('/api/security/audit', requireLocalAuth, async (_req, res) => {
+    try {
+      res.json(await hostEngine.runFullSecurityAudit());
+    } catch (err) {
+      res.status(500).json({
+        code: 'ERR_AUDIT_FAILED',
+        message: err instanceof Error ? err.message : 'Security audit execution failed.',
+      });
+    }
+  });
+
+  app.post('/api/system/backup', requireLocalAuth, (_req, res) => {
+    try {
+      res.json(hostEngine.createStateBackupSnapshot());
+    } catch (err) {
+      res.status(400).json({
+        code: 'ERR_BACKUP_FAILED',
+        message: err instanceof Error ? err.message : 'State backup snapshot failed.',
+      });
+    }
+  });
+
+  app.get('/api/release/readiness', requireLocalAuth, (_req, res) => {
+    res.json(hostEngine.getReleaseReadiness());
   });
 
   const isProd =

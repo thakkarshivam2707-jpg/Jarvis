@@ -7,6 +7,10 @@ import {
   ApprovalRequest,
   AuditLogEntry,
   CameraLifecycleRequest,
+  CompanionAudioRoute,
+  CompanionAudioRouteInput,
+  CompanionPushAlert,
+  CompanionSseEvent,
   DesktopActionRequest,
   DesktopSnapshot,
   GestureEngineConfig,
@@ -21,6 +25,8 @@ import {
   PermissionPolicy,
   PermissionPolicyInput,
   ProactiveSuggestion,
+  ProfilerSnapshot,
+  ReleaseReadinessChecklist,
   RemoteCommandRequest,
   RemoteGatewayConfig,
   RemoteGatewayStatus,
@@ -34,6 +40,7 @@ import {
   ScreenAnalysisRequest,
   ScreenAnalysisResult,
   ScreenCapabilityMatrix,
+  SecurityAuditReport,
   SettingsMap,
   SystemStatus,
   TerminalJob,
@@ -350,6 +357,32 @@ class JarvisIpcClient {
     return this.authedFetch<VoiceTurnResponse>('/api/voice/respond', {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  }
+
+  public confirmVoiceBrowserFallback(payload: {
+    decision: 'CONFIRM' | 'CANCEL';
+    speakAudio?: boolean;
+  }): Promise<VoiceTurnResponse> {
+    return this.authedFetch<VoiceTurnResponse>('/api/voice/confirm-fallback', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  public checkDesktopApp(appName: string): Promise<{
+    requested: string;
+    key: string;
+    displayName: string;
+    executable: string;
+    installed: boolean;
+    resolvedPath: string | null;
+    driverMode: string;
+    installedBrowsers: string[];
+  }> {
+    return this.authedFetch('/api/desktop/check-app', {
+      method: 'POST',
+      body: JSON.stringify({ appName }),
     });
   }
 
@@ -678,6 +711,163 @@ class JarvisIpcClient {
       throw new Error(errBody.message ?? `Remote gateway command error ${res.status}`);
     }
     return (await res.json()) as Record<string, unknown>;
+  }
+
+  private async authedOrOverrideFetch<T>(
+    url: string,
+    init?: RequestInit,
+    overrideToken?: string
+  ): Promise<T> {
+    if (!overrideToken) {
+      return this.authedFetch<T>(url, init);
+    }
+    const headers = new Headers(init?.headers);
+    headers.set('Authorization', `Bearer ${overrideToken}`);
+    if (init?.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    const res = await fetch(url, { ...init, headers });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { message?: string };
+      throw new Error(errBody.message ?? `Companion error ${res.status}`);
+    }
+    return (await res.json()) as T;
+  }
+
+  public listCompanionAlerts(overrideToken?: string): Promise<CompanionPushAlert[]> {
+    return this.authedOrOverrideFetch<CompanionPushAlert[]>(
+      '/api/remote/companion/notifications',
+      undefined,
+      overrideToken
+    );
+  }
+
+  public acknowledgeCompanionAlert(
+    id: string,
+    overrideToken?: string
+  ): Promise<CompanionPushAlert> {
+    return this.authedOrOverrideFetch<CompanionPushAlert>(
+      `/api/remote/companion/notifications/${encodeURIComponent(id)}/ack`,
+      { method: 'POST' },
+      overrideToken
+    );
+  }
+
+  public getCompanionAudioRoute(overrideToken?: string): Promise<CompanionAudioRoute> {
+    return this.authedOrOverrideFetch<CompanionAudioRoute>(
+      '/api/remote/companion/audio-route',
+      undefined,
+      overrideToken
+    );
+  }
+
+  public updateCompanionAudioRoute(
+    input: CompanionAudioRouteInput,
+    overrideToken?: string
+  ): Promise<CompanionAudioRoute> {
+    return this.authedOrOverrideFetch<CompanionAudioRoute>(
+      '/api/remote/companion/audio-route',
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+      overrideToken
+    );
+  }
+
+  public streamCompanionEvents(
+    onEvent: (evt: CompanionSseEvent) => void,
+    overrideToken?: string,
+    onError?: (message: string) => void
+  ): () => void {
+    const controller = new AbortController();
+    let closed = false;
+
+    void (async () => {
+      try {
+        let token = overrideToken ?? this.sessionToken;
+        if (!token) {
+          await this.handshake();
+          token = this.sessionToken;
+        }
+        if (!token || closed) return;
+
+        const res = await fetch('/api/remote/companion/events', {
+          method: 'GET',
+          headers: {
+            Accept: 'text/event-stream',
+            Authorization: `Bearer ${token}`,
+          },
+          signal: controller.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          throw new Error(`Companion SSE stream error ${res.status}`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!closed) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+
+          for (const frame of frames) {
+            const lines = frame.split('\n');
+            for (const line of lines) {
+              if (!line.startsWith('data:')) continue;
+              const raw = line.slice(5).trim();
+              if (!raw) continue;
+              try {
+                const parsed = JSON.parse(raw) as CompanionSseEvent;
+                onEvent(parsed);
+              } catch {
+                // Ignore malformed keepalive chunks
+              }
+            }
+          }
+        }
+      } catch (err) {
+        if (!closed && err instanceof Error && err.name !== 'AbortError') {
+          onError?.(err.message);
+        }
+      }
+    })();
+
+    return () => {
+      closed = true;
+      controller.abort();
+    };
+  }
+
+  // Phase 12: Profiler, Security Audit, Backup Snapshot & Release Readiness
+  public getProfilerSnapshot(): Promise<ProfilerSnapshot> {
+    return this.authedFetch<ProfilerSnapshot>('/api/system/profiler');
+  }
+
+  public runFullSecurityAudit(): Promise<SecurityAuditReport> {
+    return this.authedFetch<SecurityAuditReport>('/api/security/audit', {
+      method: 'POST',
+    });
+  }
+
+  public createStateBackup(): Promise<{
+    backupFile: string;
+    bytes: number;
+    sha256: string;
+    createdAt: string;
+  }> {
+    return this.authedFetch('/api/system/backup', {
+      method: 'POST',
+    });
+  }
+
+  public getReleaseReadiness(): Promise<ReleaseReadinessChecklist> {
+    return this.authedFetch<ReleaseReadinessChecklist>('/api/release/readiness');
   }
 }
 

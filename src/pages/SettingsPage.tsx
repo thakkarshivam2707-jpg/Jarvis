@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Check, RefreshCw, Save, Volume2 } from 'lucide-react';
+import { Check, Mic, RefreshCw, Save, Trash2, Volume2 } from 'lucide-react';
 import { SettingsMap, VoiceConfig, VoiceLanguageCode } from '../../packages/shared-contracts/src/index';
 import { useJarvis } from '../state/JarvisContext';
 import { AudioDeviceOption, listAudioDevices } from '../voice/voiceController';
@@ -9,10 +9,15 @@ export function SettingsPage() {
     settings,
     voiceConfig,
     voiceCapabilities,
+    voiceRms,
+    voiceEnrolling,
+    voiceEnrollProgress,
     saveSettings,
     saveVoiceConfig,
     refreshVoiceCapabilities,
     speakText,
+    enrollMyVoice,
+    clearVoiceProfile,
   } = useJarvis();
 
   const [draft, setDraft] = useState<SettingsMap>(settings);
@@ -390,6 +395,135 @@ export function SettingsPage() {
               className="w-4 h-4 accent-cyan-400"
             />
           </label>
+
+          <label className="flex items-center justify-between gap-3 cursor-pointer">
+            <span className="text-slate-200">Auto-Start Hands-Free Wake Listening</span>
+            <input
+              type="checkbox"
+              checked={voiceDraft.autoStartWakeListening}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, autoStartWakeListening: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 cursor-pointer">
+            <span className="text-slate-200">Verify Enrolled Voiceprint on Wake</span>
+            <input
+              type="checkbox"
+              checked={voiceDraft.requireSpeakerMatch}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, requireSpeakerMatch: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 cursor-pointer">
+            <span className="text-slate-200">Pop Up HUD &amp; Focus on &quot;Jarvis&quot; Wake</span>
+            <input
+              type="checkbox"
+              checked={voiceDraft.wakePopoutOnDetect}
+              onChange={(e) => setVoiceDraft({ ...voiceDraft, wakePopoutOnDetect: e.target.checked })}
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+        </div>
+
+        {/* Voiceprint Enrollment & Speaker Verification */}
+        <div className="border-t border-white/8 pt-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-medium text-white">Voiceprint Enrollment &amp; Hands-Free Wake</h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Store your vocal signature locally so saying &quot;Jarvis&quot; wakes the assistant without clicking buttons.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={voiceEnrolling}
+                onClick={() => void enrollMyVoice().catch((err) => setError(err instanceof Error ? err.message : 'Enrollment failed'))}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-cyan-400/40 bg-cyan-500/20 hover:bg-cyan-500/30 text-xs font-medium text-cyan-100 disabled:opacity-50 whitespace-nowrap"
+              >
+                <Mic className="w-3.5 h-3.5" />
+                {voiceEnrolling
+                  ? `Recording ${Math.round(voiceEnrollProgress * 100)}%`
+                  : voiceConfig.speakerProfile
+                  ? 'Re-Enroll My Voice'
+                  : 'Enroll My Voice'}
+              </button>
+              {voiceConfig.speakerProfile && (
+                <button
+                  type="button"
+                  onClick={() => void clearVoiceProfile().catch(() => undefined)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-400/35 bg-rose-500/15 hover:bg-rose-500/25 text-xs text-rose-100 whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Reset Voiceprint
+                </button>
+              )}
+            </div>
+          </div>
+
+          {voiceEnrolling && (
+            <div className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between text-cyan-200 font-mono tabular-nums">
+                <span>Speak naturally: &quot;Hey Jarvis, open my workspace&quot;</span>
+                <span>{Math.round(voiceEnrollProgress * 100)}% · RMS {voiceRms.toFixed(3)}</span>
+              </div>
+              <div className="h-1.5 rounded bg-[#050811] border border-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-cyan-400 transition-all duration-75"
+                  style={{ width: `${Math.round(voiceEnrollProgress * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {voiceConfig.speakerProfile ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs pt-1">
+              <div className="p-3 rounded-lg bg-[#050811] border border-white/10 space-y-1 font-mono tabular-nums">
+                <div className="text-cyan-300">
+                  Enrolled: {voiceConfig.speakerProfile.ownerLabel} · {Math.round(voiceConfig.speakerProfile.pitchHz)} Hz
+                </div>
+                <div className="text-slate-400">
+                  Centroid {Math.round(voiceConfig.speakerProfile.spectralCentroidHz)} Hz ·{' '}
+                  {new Date(voiceConfig.speakerProfile.enrolledAt).toLocaleString()}
+                </div>
+              </div>
+
+              <label className="space-y-1.5">
+                <span className="text-slate-300 flex justify-between">
+                  <span>Voiceprint Similarity Threshold</span>
+                  <span className="font-mono tabular-nums text-cyan-300">
+                    {Math.round((voiceDraft.speakerProfile?.similarityThreshold ?? voiceConfig.speakerProfile.similarityThreshold) * 100)}%
+                  </span>
+                </span>
+                <input
+                  type="range"
+                  min={0.45}
+                  max={0.95}
+                  step={0.05}
+                  value={voiceDraft.speakerProfile?.similarityThreshold ?? voiceConfig.speakerProfile.similarityThreshold}
+                  onChange={(e) => {
+                    const threshold = Number(e.target.value);
+                    const baseProfile = voiceDraft.speakerProfile ?? voiceConfig.speakerProfile;
+                    if (!baseProfile) return;
+                    setVoiceDraft({
+                      ...voiceDraft,
+                      speakerProfile: {
+                        ...baseProfile,
+                        similarityThreshold: threshold,
+                      },
+                    });
+                  }}
+                  className="w-full accent-cyan-400"
+                />
+              </label>
+            </div>
+          ) : (
+            <div className="text-xs text-slate-400">
+              No voiceprint enrolled yet. Enroll your voice above so wake listening learns your vocal profile.
+            </div>
+          )}
         </div>
       </section>
 

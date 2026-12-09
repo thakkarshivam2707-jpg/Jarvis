@@ -162,6 +162,61 @@ def audit_remote_posture(
     ]
 
 
+from ..security import redact_secrets
+
+ALLOWED_COMPANION_AUDIO_MODES = (
+    "HOST_DEFAULT",
+    "PHONE_SPEAKER",
+    "PHONE_EARPIECE",
+    "BLUETOOTH_HEADSET",
+)
+
+
+def validate_companion_audio_route(
+    route: dict[str, Any],
+    *,
+    emergency_stopped: bool = False,
+) -> dict[str, Any]:
+    if emergency_stopped:
+        raise PermissionError(
+            "ERR_EMERGENCY_STOP_ACTIVE: Companion audio routing is locked while Emergency Stop is active."
+        )
+    mode = str(route.get("mode", "HOST_DEFAULT"))
+    if mode not in ALLOWED_COMPANION_AUDIO_MODES:
+        raise ValueError(f"ERR_VALIDATION_FAILED: Unsupported companion audio route mode '{mode}'.")
+    raw_label = str(route.get("headsetLabel", "Phone Audio Endpoint")).strip()[:80]
+    label_scan = redact_secrets(raw_label)
+    if label_scan.redacted_count > 0:
+        raise PermissionError("ERR_SECRET_DETECTED: Audio endpoint label cannot contain secret tokens.")
+    if mode == "BLUETOOTH_HEADSET" and not label_scan.sanitized:
+        raise ValueError("ERR_VALIDATION_FAILED: Bluetooth headset route requires an endpoint label.")
+    return {
+        "valid": True,
+        "mode": mode,
+        "headsetLabel": label_scan.sanitized or "Phone Audio Endpoint",
+        "micRelayEnabled": bool(route.get("micRelayEnabled", True)),
+        "ttsPlaybackOnPhone": bool(route.get("ttsPlaybackOnPhone", True)),
+        "audioEndpointOnly": True,
+    }
+
+
+def format_approval_push_alert(approval: dict[str, Any]) -> dict[str, Any]:
+    raw_target = str(approval.get("target", ""))[:200]
+    raw_rationale = str(approval.get("rationale", ""))[:400]
+    target_scan = redact_secrets(raw_target)
+    rationale_scan = redact_secrets(raw_rationale)
+    return {
+        "approvalId": str(approval.get("id", "")),
+        "requestType": str(approval.get("requestType", "TERMINAL_CMD")),
+        "scope": str(approval.get("scope", "terminal.exec")),
+        "target": target_scan.sanitized,
+        "rationale": rationale_scan.sanitized,
+        "status": str(approval.get("status", "PENDING")),
+        "redactedCount": target_scan.redacted_count + rationale_scan.redacted_count,
+        "highPriority": True,
+    }
+
+
 class RemoteAccessGuard:
     def validate_config(self, config: dict[str, Any]) -> dict[str, Any]:
         return validate_gateway_config(config)
@@ -195,3 +250,14 @@ class RemoteAccessGuard:
         emergency_stopped: bool = False,
     ) -> list[dict[str, Any]]:
         return audit_remote_posture(config, devices, sessions, emergency_stopped)
+
+    def validate_companion_audio(
+        self,
+        route: dict[str, Any],
+        *,
+        emergency_stopped: bool = False,
+    ) -> dict[str, Any]:
+        return validate_companion_audio_route(route, emergency_stopped=emergency_stopped)
+
+    def build_push_alert(self, approval: dict[str, Any]) -> dict[str, Any]:
+        return format_approval_push_alert(approval)

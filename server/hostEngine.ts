@@ -16,6 +16,11 @@ import {
   type AuditLogEntry,
   CameraLifecycleRequestSchema,
   type DataClassification,
+  type CompanionAudioRoute,
+  CompanionAudioRouteInputSchema,
+  type CompanionPushAlert,
+  type CompanionSseEvent,
+  DEFAULT_COMPANION_AUDIO_ROUTE,
   DEFAULT_GESTURE_CONFIG,
   DEFAULT_REMOTE_GATEWAY_CONFIG,
   DEFAULT_SETTINGS,
@@ -40,7 +45,9 @@ import {
   type PermissionPolicyInput,
   PermissionPolicyInputSchema,
   type ProactiveSuggestion,
+  type ProfilerSnapshot,
   redactSecrets,
+  type ReleaseReadinessChecklist,
   type RemoteCommandRequest,
   RemoteCommandRequestSchema,
   type RemoteGatewayConfig,
@@ -61,6 +68,8 @@ import {
   type ScreenAnalysisResult,
   type ScreenCapabilityMatrix,
   type ScreenChartTableExtraction,
+  type SecurityAuditCheck,
+  type SecurityAuditReport,
   type SettingsMap,
   SettingsMapSchema,
   type SidecarHealth,
@@ -118,6 +127,8 @@ interface PersistedHostState {
   remoteConfig: RemoteGatewayConfig;
   remoteDevices: PairedRemoteDevice[];
   remoteSessions: RemoteSessionRecord[];
+  companionAudioRoute: CompanionAudioRoute;
+  companionAlerts: CompanionPushAlert[];
 }
 
 interface PendingRpc {
@@ -246,7 +257,13 @@ function defaultAllowedApps(now: string): AllowedApp[] {
     { id: 'app_notepad', name: 'Notepad', executable: 'notepad.exe', category: 'editor', enabled: true },
     { id: 'app_explorer', name: 'File Explorer', executable: 'explorer.exe', category: 'utility', enabled: true },
     { id: 'app_edge', name: 'Microsoft Edge', executable: 'msedge.exe', category: 'browser', enabled: true },
+    { id: 'app_chrome', name: 'Google Chrome', executable: 'chrome.exe', category: 'browser', enabled: true },
+    { id: 'app_firefox', name: 'Mozilla Firefox', executable: 'firefox.exe', category: 'browser', enabled: true },
+    { id: 'app_brave', name: 'Brave Browser', executable: 'brave.exe', category: 'browser', enabled: true },
+    { id: 'app_opera', name: 'Opera Browser', executable: 'opera.exe', category: 'browser', enabled: true },
     { id: 'app_terminal', name: 'Windows Terminal', executable: 'wt.exe', category: 'terminal', enabled: true },
+    { id: 'app_calc', name: 'Calculator', executable: 'calc.exe', category: 'utility', enabled: true },
+    { id: 'app_paint', name: 'Paint', executable: 'mspaint.exe', category: 'utility', enabled: true },
   ];
   return base.map((item) => ({ ...item, addedAt: now }));
 }
@@ -317,6 +334,7 @@ function defaultWorkflows(now: string): WorkflowDefinition[] {
 }
 
 export class JarvisHostEngine {
+  private readonly dataDir: string;
   private readonly dataFilePath: string;
   private readonly ipcSecret: Buffer;
   private state: PersistedHostState;
@@ -359,6 +377,16 @@ export class JarvisHostEngine {
   private remoteChallenges = new Map<string, RemoteSessionChallenge>();
   private usedRemoteNonces = new Set<string>();
   private lastRemoteAuditChecks: RemotePostureCheck[] = [];
+  private companionSubscribers = new Set<(event: CompanionSseEvent) => void>();
+  private lastSecurityAuditReport: SecurityAuditReport | null = null;
+  private lastBackupFilename: string | null = null;
+  private pendingBrowserSearch: {
+    id: string;
+    query: string;
+    requestedBrowser: string;
+    fallbackUrl: string;
+    createdAtMs: number;
+  } | null = null;
 
   constructor(dataDir = path.resolve(process.cwd(), '.jarvis-data')) {
     let resolvedDir = dataDir;
@@ -369,7 +397,8 @@ export class JarvisHostEngine {
       resolvedDir = path.join(os.tmpdir(), 'jarvis-data');
       fs.mkdirSync(resolvedDir, { recursive: true });
     }
-    this.dataFilePath = path.join(resolvedDir, 'host-state.json');
+    this.dataDir = path.resolve(resolvedDir);
+    this.dataFilePath = path.join(this.dataDir, 'host-state.json');
     this.ipcSecret = crypto.randomBytes(32);
     this.remoteHostPublicKeyPem = this.remoteHostKeyPair.publicKey
       .export({ type: 'spki', format: 'pem' })
@@ -400,7 +429,12 @@ export class JarvisHostEngine {
             ? GestureEngineConfigSchema.parse(parsed.gestureConfig)
             : DEFAULT_GESTURE_CONFIG,
           gestureProfiles: parsed.gestureProfiles ?? defaultGestureProfiles(now),
-          allowedApps: parsed.allowedApps ?? defaultAllowedApps(now),
+          allowedApps: (() => {
+            const loaded = parsed.allowedApps ?? [];
+            const defaults = defaultAllowedApps(now);
+            const seen = new Set(loaded.map((a) => a.executable.toLowerCase()));
+            return [...loaded, ...defaults.filter((d) => !seen.has(d.executable.toLowerCase()))];
+          })(),
           approvals: parsed.approvals ?? [],
           voiceConfig: parsed.voiceConfig
             ? VoiceConfigSchema.parse(parsed.voiceConfig)
@@ -417,6 +451,8 @@ export class JarvisHostEngine {
             : DEFAULT_REMOTE_GATEWAY_CONFIG,
           remoteDevices: parsed.remoteDevices ?? [],
           remoteSessions: parsed.remoteSessions ?? [],
+          companionAudioRoute: parsed.companionAudioRoute ?? DEFAULT_COMPANION_AUDIO_ROUTE,
+          companionAlerts: parsed.companionAlerts ?? [],
         };
       } catch {
         // Fall through to clean initialization if state file is corrupted
@@ -442,6 +478,8 @@ export class JarvisHostEngine {
       remoteConfig: DEFAULT_REMOTE_GATEWAY_CONFIG,
       remoteDevices: [],
       remoteSessions: [],
+      companionAudioRoute: DEFAULT_COMPANION_AUDIO_ROUTE,
+      companionAlerts: [],
     };
     this.state = initial;
     this.appendAudit(
@@ -839,11 +877,22 @@ export class JarvisHostEngine {
       }
     }
     this.lastRemoteAuditChecks = this.computeLocalRemotePosture();
+    for (const alert of this.state.companionAlerts) {
+      if (alert.status === 'PENDING') {
+        alert.status = 'DENIED';
+      }
+    }
+    this.emitCompanionEvent('emergency.stop', {
+      source,
+      reason,
+      revokedRemoteSessions,
+    });
     if (
       cancelledJobs > 0 ||
       cancelledWorkflows > 0 ||
       this.state.screenAnalyses.length > 0 ||
-      revokedRemoteSessions > 0
+      revokedRemoteSessions > 0 ||
+      this.state.companionAlerts.length > 0
     ) {
       this.persistState();
     }
@@ -879,6 +928,7 @@ export class JarvisHostEngine {
         this.sidecarHealth.status = 'DEGRADED';
       }
     }
+    this.emitCompanionEvent('emergency.reset', { emergencyStopped: false });
     this.appendAudit(
       'user:ui',
       'security',
@@ -914,6 +964,7 @@ export class JarvisHostEngine {
           }
           this.pendingCloudScreens.delete(item.id);
         }
+        this.syncCompanionAlertStatus(item.id, 'EXPIRED');
         changed = true;
       }
     }
@@ -928,7 +979,7 @@ export class JarvisHostEngine {
     const chain = verifyAuditChainRecords(this.state.auditLogs);
     const pendingCount = this.state.approvals.filter((a) => a.status === 'PENDING').length;
     return {
-      phase: 10,
+      phase: 12,
       runtimeEnvironment: 'web-host-bridge',
       cameraActive: this.cameraActive,
       cameraDeviceLabel: this.cameraDeviceLabel,
@@ -1512,7 +1563,7 @@ export class JarvisHostEngine {
         decidedAt: null,
         expiresAt: new Date(now.getTime() + 120_000).toISOString(),
       };
-      this.state.approvals.unshift(approval);
+      this.enqueueApprovalRequest(approval);
       this.persistState();
       this.appendAudit(
         `user:${req.source}`,
@@ -1602,6 +1653,7 @@ export class JarvisHostEngine {
     if (decision === 'DENY') {
       approval.status = 'DENIED';
       approval.decidedAt = nowIso;
+      this.syncCompanionAlertStatus(approval.id, 'DENIED');
       const deniedJobId = typeof approval.payload.jobId === 'string' ? approval.payload.jobId : null;
       if (deniedJobId) {
         const job = this.state.terminalJobs.find((j) => j.id === deniedJobId);
@@ -1673,11 +1725,12 @@ export class JarvisHostEngine {
 
       approval.status = 'EXECUTED';
       approval.decidedAt = nowIso;
+      this.syncCompanionAlertStatus(approval.id, 'EXECUTED');
       this.syncAiStepApproval(approval, 'EXECUTED', beforeSnap, snapshot);
       await this.syncWorkflowStepOnApproval(approval, 'APPROVED', snapshot.lastActionResult ?? 'Executed.');
       this.persistState();
       this.appendAudit(
-        'user:ui',
+        actor,
         'desktop',
         action,
         approval.target,
@@ -1689,6 +1742,7 @@ export class JarvisHostEngine {
     } catch (err) {
       approval.status = 'FAILED';
       approval.decidedAt = nowIso;
+      this.syncCompanionAlertStatus(approval.id, 'FAILED');
       this.syncAiStepApproval(
         approval,
         'FAILED',
@@ -1892,7 +1946,14 @@ export class JarvisHostEngine {
     const detection = await this.detectVoiceCommand(rawText);
     const mode = input.mode ?? 'PUSH_TO_TALK';
 
-    if (mode === 'WAKE_WORD' && !detection.wakeWordDetected) {
+    const pendingConfirmMatch =
+      this.pendingBrowserSearch &&
+      Date.now() - this.pendingBrowserSearch.createdAtMs < 120_000 &&
+      /^(yes|yeah|yep|sure|ok|okay|haan|ha|kar\s*do|search\s*(?:on|in)?\s*(?:my\s+)?default\s*browser|default\s*browser|proceed|go\s*ahead|no|nope|nah|cancel|nahi|mat\s*karo|stop)\b/i.test(
+        (detection.commandText.trim() || rawText).toLowerCase()
+      );
+
+    if (mode === 'WAKE_WORD' && !detection.wakeWordDetected && !pendingConfirmMatch) {
       return {
         detection,
         replyText: `Heard "${rawText}". Say "${this.state.voiceConfig.wakeWordPhrase}" first in Wake Word mode, or use Push-to-Talk.`,
@@ -1906,8 +1967,47 @@ export class JarvisHostEngine {
       };
     }
 
-    const command = (detection.commandText || rawText).trim();
+    const rawCommand = detection.commandText.trim();
+    if (detection.wakeWordDetected && !rawCommand) {
+      const replyText =
+        detection.language === 'hi-Latn'
+          ? 'Haan, main sun raha hoon. Boliye kya karna hai?'
+          : "Yes, I'm listening. What would you like me to do?";
+      const audio = input.speakAudio
+        ? await synthesizeVoiceSpeechWithGemini({ text: replyText }).catch(() => null)
+        : null;
+      return {
+        detection,
+        replyText,
+        spokenLanguage: detection.language,
+        intent: 'WAKE_ACK',
+        actionTaken: 'WAKE_ACK',
+        navigateTo: null,
+        plan: null,
+        wakeTriggered: true,
+        audioBase64: audio?.audioBase64 ?? null,
+        audioMimeType: audio?.mimeType ?? null,
+      };
+    }
+
+    const command = (rawCommand || rawText).trim();
     const cmdLower = command.toLowerCase();
+
+    // Handle active pending missing-browser confirmation ("Yes" / "Haan" / "No")
+    if (this.pendingBrowserSearch && Date.now() - this.pendingBrowserSearch.createdAtMs < 120_000) {
+      if (
+        /^(yes|yeah|yep|sure|ok|okay|haan|ha|kar\s*do|search\s*(?:on|in)?\s*(?:my\s+)?default\s*browser|default\s*browser|proceed|go\s*ahead)\b/i.test(
+          cmdLower
+        )
+      ) {
+        return this.confirmPendingBrowserSearch('CONFIRM', input.speakAudio, detection);
+      }
+      if (/^(no|nope|nah|cancel|nahi|mat\s*karo|stop)\b/i.test(cmdLower)) {
+        return this.confirmPendingBrowserSearch('CANCEL', input.speakAudio, detection);
+      }
+    } else if (this.pendingBrowserSearch) {
+      this.pendingBrowserSearch = null;
+    }
 
     const navTargets: Array<{ page: PageId; label: string; patterns: RegExp[] }> = [
       { page: 'live-camera', label: 'Live Camera', patterns: [/\b(live\s+camera|camera\s+tab|camera\s+page)\b/i, /\b(open|show|go\s+to|switch\s+to)\s+(the\s+)?camera\b/i, /\bcamera\s+(kholo|khol|dikhao)\b/i] },
@@ -1939,14 +2039,21 @@ export class JarvisHostEngine {
         actionTaken: 'NAVIGATED',
         navigateTo: navMatch.page,
         plan: null,
+        wakeTriggered: detection.wakeWordDetected,
         audioBase64: audio?.audioBase64 ?? null,
         audioMimeType: audio?.mimeType ?? null,
       };
     }
 
+    // Smart browser check + web search orchestration ("search X in Brave", "search Y", "open browser")
+    const parsedSearch = this.parseBrowserSearchCommand(command);
+    if (parsedSearch) {
+      return this.handleBrowserSearchTurn(parsedSearch, detection, input.speakAudio);
+    }
+
     const isActionCommand =
-      /\b(move|resize|focus|minimize|maximize|launch|start|type|clipboard|powershell|cmd|bash|git\s+status|docker\s+ps|terminal|notepad|vscode|vs\s*code|browser|edge|explorer|kholo|khol|chalao)\b/i.test(cmdLower) ||
-      /\b(open\s+(?:windows|notepad|vscode|terminal|edge|explorer|browser)|inspect\s+windows|check\s+(?:open\s+)?windows|happening\s+on\s+my\s+screen|analyze\s+(?:my\s+)?screen|what\s+is\s+on\s+my\s+screen|system\s+status|remote\s+(?:access|gateway|sessions)|paired\s+devices|detect\s+language|automate\s+my\s+workflow|suggest\s+workflow|what\s+do\s+you\s+remember|show\s+memory|inspect\s+memory)\b/i.test(cmdLower);
+      /\b(move|resize|focus|minimize|maximize|launch|start|type|clipboard|powershell|cmd|bash|git\s+status|docker\s+ps|terminal|notepad|notped|notpad|vscode|vs\s*code|browser|chrome|firefox|brave|opera|edge|calculator|calc|paint|explorer|kholo|khol|chalao)\b/i.test(cmdLower) ||
+      /\b(open\s+(?:windows|notepad|notped|notpad|vscode|vs\s*code|terminal|edge|chrome|firefox|brave|opera|explorer|browser|calculator|paint)|inspect\s+windows|check\s+(?:open\s+)?windows|happening\s+on\s+my\s+screen|analyze\s+(?:my\s+)?screen|what\s+is\s+on\s+my\s+screen|system\s+status|remote\s+(?:access|gateway|sessions)|paired\s+devices|detect\s+language|automate\s+my\s+workflow|suggest\s+workflow|what\s+do\s+you\s+remember|show\s+memory|inspect\s+memory)\b/i.test(cmdLower);
 
     if (isActionCommand) {
       const { plan } = await this.submitAiPrompt({
@@ -1968,6 +2075,7 @@ export class JarvisHostEngine {
           actionTaken: 'BLOCKED',
           navigateTo: null,
           plan,
+          wakeTriggered: detection.wakeWordDetected,
           audioBase64: audio?.audioBase64 ?? null,
           audioMimeType: audio?.mimeType ?? null,
         };
@@ -1986,6 +2094,7 @@ export class JarvisHostEngine {
           actionTaken: 'CONVERSATION',
           navigateTo: null,
           plan,
+          wakeTriggered: detection.wakeWordDetected,
           audioBase64: audio?.audioBase64 ?? null,
           audioMimeType: audio?.mimeType ?? null,
         };
@@ -1995,6 +2104,11 @@ export class JarvisHostEngine {
       const updatedPlan = execRes.plan;
       let actionTaken: VoiceTurnResponse['actionTaken'] = 'PLAN_EXECUTED';
       let replyText = updatedPlan.assistantSummary;
+      let navigateTo: PageId | null = null;
+
+      if (/\b(open|launch|start|kholo|khol|chalao)\s+terminal\b/i.test(cmdLower)) {
+        navigateTo = 'terminal-control';
+      }
 
       if (updatedPlan.status === 'AWAITING_APPROVAL') {
         actionTaken = 'APPROVAL_QUEUED';
@@ -2019,10 +2133,11 @@ export class JarvisHostEngine {
         spokenLanguage: detection.language,
         intent: updatedPlan.intent,
         actionTaken,
-        navigateTo: null,
+        navigateTo,
         plan: updatedPlan,
+        wakeTriggered: detection.wakeWordDetected,
         audioBase64: audio?.audioBase64 ?? null,
-        audioMimeType: audio?.audioMimeType ?? null,
+        audioMimeType: audio?.mimeType ?? null,
       };
     }
 
@@ -2110,6 +2225,266 @@ export class JarvisHostEngine {
       actionTaken: 'CONVERSATION',
       navigateTo: null,
       plan: null,
+      wakeTriggered: detection.wakeWordDetected,
+      audioBase64: audio?.audioBase64 ?? null,
+      audioMimeType: audio?.mimeType ?? null,
+    };
+  }
+
+  public async checkDesktopAppInstalled(appName: string): Promise<{
+    requested: string;
+    key: string;
+    displayName: string;
+    executable: string;
+    installed: boolean;
+    resolvedPath: string | null;
+    driverMode: string;
+    installedBrowsers: string[];
+  }> {
+    return (await this.callSidecar('desktop.check_app', { appName })) as {
+      requested: string;
+      key: string;
+      displayName: string;
+      executable: string;
+      installed: boolean;
+      resolvedPath: string | null;
+      driverMode: string;
+      installedBrowsers: string[];
+    };
+  }
+
+  private parseBrowserSearchCommand(
+    command: string
+  ): { query: string; requestedBrowser: string | null; openOnly?: boolean } | null {
+    const clean = command.trim();
+    if (!clean) return null;
+
+    if (/^(?:open|launch|start)\s+(?:the\s+|my\s+)?(?:default\s+)?browser$/i.test(clean)) {
+      return { query: '', requestedBrowser: null, openOnly: true };
+    }
+
+    // "open chrome and search for <query>"
+    const openThenSearch = clean.match(
+      /^(?:please\s+)?(?:open|launch|start)\s+(chrome|google chrome|brave|firefox|edge|microsoft edge|opera|safari)(?:\s+browser)?\s+(?:and\s+)?(?:search|google|look\s+up|find)\s+(?:for\s+)?(.+)$/i
+    );
+    if (openThenSearch) {
+      return {
+        requestedBrowser: openThenSearch[1]!.trim(),
+        query: openThenSearch[2]!.replace(/\s+(?:for me|please)$/i, '').trim(),
+      };
+    }
+
+    // "search <query> in/on <browser>" or "search <query>"
+    const searchMatch = clean.match(
+      /^(?:please\s+)?(?:search|swarch|google|look\s+up|find)\s+(?:for\s+)?(.+)$/i
+    );
+    if (!searchMatch) return null;
+
+    let rest = searchMatch[1]!.trim();
+    let requestedBrowser: string | null = null;
+    const browserTail = rest.match(
+      /^(.*?)\s+(?:for\s+me\s+)?(?:in|on|using|via)\s+(chrome|google chrome|brave|brave browser|firefox|mozilla firefox|edge|microsoft edge|opera|opera browser|safari|vivaldi|tor browser|arc browser|chromium|default browser|my browser|browser|[a-z0-9_-]+\s+browser)(?:\s+(?:for me|please))?$/i
+    );
+    if (browserTail) {
+      rest = browserTail[1]!.trim();
+      const rawB = browserTail[2]!.trim().toLowerCase();
+      if (!['default browser', 'my browser', 'browser'].includes(rawB)) {
+        requestedBrowser = browserTail[2]!.trim();
+      }
+    }
+    rest = rest.replace(/\s+(?:for me|please)$/i, '').trim();
+    if (!rest) return null;
+    return { query: rest, requestedBrowser };
+  }
+
+  private async handleBrowserSearchTurn(
+    parsed: { query: string; requestedBrowser: string | null; openOnly?: boolean },
+    detection: VoiceDetectResult,
+    speakAudio?: boolean
+  ): Promise<VoiceTurnResponse> {
+    const searchUrl = parsed.openOnly
+      ? 'https://www.google.com'
+      : `https://www.google.com/search?q=${encodeURIComponent(parsed.query)}`;
+
+    if (parsed.requestedBrowser) {
+      const check = await this.checkDesktopAppInstalled(parsed.requestedBrowser).catch(() => ({
+        requested: parsed.requestedBrowser!,
+        key: parsed.requestedBrowser!.toLowerCase(),
+        displayName: parsed.requestedBrowser!,
+        executable: `${parsed.requestedBrowser!.toLowerCase()}.exe`,
+        installed: false,
+        resolvedPath: null,
+        driverMode: 'non_windows_dry_run',
+        installedBrowsers: [] as string[],
+      }));
+
+      if (!check.installed) {
+        const promptId = `bconf_${crypto.randomUUID().slice(0, 8)}`;
+        this.pendingBrowserSearch = {
+          id: promptId,
+          query: parsed.query,
+          requestedBrowser: check.displayName,
+          fallbackUrl: searchUrl,
+          createdAtMs: Date.now(),
+        };
+        const replyText = `${check.displayName} is not installed on your system. Should I search for "${parsed.query}" in your default browser instead?`;
+        const audio = speakAudio
+          ? await synthesizeVoiceSpeechWithGemini({ text: replyText }).catch(() => null)
+          : null;
+        this.appendAudit('user:voice', 'desktop', 'browser.check_missing', check.displayName, 'PERSONAL', 'SUCCESS', {
+          installed: false,
+          query: parsed.query,
+        });
+        return {
+          detection,
+          replyText,
+          spokenLanguage: detection.language,
+          intent: 'BROWSER_FALLBACK_CONFIRM',
+          actionTaken: 'CONFIRM_REQUIRED',
+          navigateTo: null,
+          plan: null,
+          wakeTriggered: detection.wakeWordDetected,
+          clientOpenUrl: null,
+          confirmationPrompt: {
+            id: promptId,
+            message: replyText,
+            confirmLabel: 'Yes, Use Default Browser',
+            cancelLabel: 'Cancel',
+            fallbackUrl: searchUrl,
+            browserName: check.displayName,
+            query: parsed.query,
+          },
+          audioBase64: audio?.audioBase64 ?? null,
+          audioMimeType: audio?.mimeType ?? null,
+        };
+      }
+
+      await this.callSidecar('desktop.web_search', {
+        url: searchUrl,
+        browserName: check.displayName,
+      }).catch(() => null);
+
+      const replyText = `Searching for "${parsed.query}" in ${check.displayName}.`;
+      const audio = speakAudio
+        ? await synthesizeVoiceSpeechWithGemini({ text: replyText }).catch(() => null)
+        : null;
+      this.appendAudit('user:voice', 'desktop', 'browser.web_search', check.displayName, 'PERSONAL', 'SUCCESS', {
+        installed: true,
+        query: parsed.query,
+      });
+      return {
+        detection,
+        replyText,
+        spokenLanguage: detection.language,
+        intent: 'WEB_SEARCH',
+        actionTaken: 'WEB_SEARCH_READY',
+        navigateTo: null,
+        plan: null,
+        wakeTriggered: detection.wakeWordDetected,
+        clientOpenUrl: searchUrl,
+        audioBase64: audio?.audioBase64 ?? null,
+        audioMimeType: audio?.mimeType ?? null,
+      };
+    }
+
+    await this.callSidecar('desktop.web_search', {
+      url: searchUrl,
+      browserName: null,
+    }).catch(() => null);
+
+    const replyText = parsed.openOnly
+      ? 'Opening your default web browser.'
+      : `Searching for "${parsed.query}" in your default browser.`;
+    const audio = speakAudio
+      ? await synthesizeVoiceSpeechWithGemini({ text: replyText }).catch(() => null)
+      : null;
+    this.appendAudit('user:voice', 'desktop', 'browser.web_search', 'Default Browser', 'PERSONAL', 'SUCCESS', {
+      query: parsed.query || '(home)',
+    });
+    return {
+      detection,
+      replyText,
+      spokenLanguage: detection.language,
+      intent: 'WEB_SEARCH',
+      actionTaken: 'WEB_SEARCH_READY',
+      navigateTo: null,
+      plan: null,
+      wakeTriggered: detection.wakeWordDetected,
+      clientOpenUrl: searchUrl,
+      audioBase64: audio?.audioBase64 ?? null,
+      audioMimeType: audio?.mimeType ?? null,
+    };
+  }
+
+  public async confirmPendingBrowserSearch(
+    decision: 'CONFIRM' | 'CANCEL',
+    speakAudio = false,
+    existingDetection?: VoiceDetectResult
+  ): Promise<VoiceTurnResponse> {
+    const pending = this.pendingBrowserSearch;
+    this.pendingBrowserSearch = null;
+
+    const detection: VoiceDetectResult =
+      existingDetection ?? {
+        language: this.state.voiceConfig.selectedLanguage,
+        languageName: this.state.voiceConfig.selectedLanguage,
+        script: 'Latin',
+        confidence: 1,
+        wakeWordDetected: true,
+        commandText: decision === 'CONFIRM' ? 'yes' : 'cancel',
+      };
+
+    if (!pending) {
+      return {
+        detection,
+        replyText: 'No pending browser search confirmation.',
+        spokenLanguage: detection.language,
+        intent: 'BROWSER_FALLBACK_CONFIRM',
+        actionTaken: 'CONVERSATION',
+        navigateTo: null,
+        plan: null,
+      };
+    }
+
+    if (decision === 'CANCEL') {
+      const replyText = `Cancelled search for "${pending.query}".`;
+      const audio = speakAudio
+        ? await synthesizeVoiceSpeechWithGemini({ text: replyText }).catch(() => null)
+        : null;
+      return {
+        detection,
+        replyText,
+        spokenLanguage: detection.language,
+        intent: 'BROWSER_FALLBACK_CANCELLED',
+        actionTaken: 'CONVERSATION',
+        navigateTo: null,
+        plan: null,
+        audioBase64: audio?.audioBase64 ?? null,
+        audioMimeType: audio?.mimeType ?? null,
+      };
+    }
+
+    await this.callSidecar('desktop.web_search', {
+      url: pending.fallbackUrl,
+      browserName: null,
+    }).catch(() => null);
+
+    const replyText = `Searching for "${pending.query}" in your default browser.`;
+    const audio = speakAudio
+      ? await synthesizeVoiceSpeechWithGemini({ text: replyText }).catch(() => null)
+      : null;
+    this.appendAudit('user:voice', 'desktop', 'browser.default_fallback', pending.requestedBrowser, 'PERSONAL', 'SUCCESS', {
+      query: pending.query,
+    });
+    return {
+      detection,
+      replyText,
+      spokenLanguage: detection.language,
+      intent: 'WEB_SEARCH_DEFAULT_FALLBACK',
+      actionTaken: 'WEB_SEARCH_READY',
+      navigateTo: null,
+      plan: null,
+      clientOpenUrl: pending.fallbackUrl,
       audioBase64: audio?.audioBase64 ?? null,
       audioMimeType: audio?.mimeType ?? null,
     };
@@ -2601,7 +2976,7 @@ export class JarvisHostEngine {
           decidedAt: null,
           expiresAt: new Date(now.getTime() + 120_000).toISOString(),
         };
-        this.state.approvals.unshift(approval);
+        this.enqueueApprovalRequest(approval);
         step.status = 'AWAITING_APPROVAL';
         step.approvalId = approval.id;
         step.outputSummary = `Paused for operator approval (${approval.id}).`;
@@ -2683,6 +3058,17 @@ export class JarvisHostEngine {
         } else if (step.toolName === 'remote.status') {
           const remote = this.getRemoteStatus();
           step.outputSummary = `Gateway ${remote.tunnelState} (${remote.config.relayMode}), ${remote.activeDevicesCount} active device(s), ${remote.activeSessionsCount} active session(s), rawPorts=0.`;
+        } else if (step.toolName === 'companion.status') {
+          const androidDevices = this.state.remoteDevices.filter(
+            (d) => d.status === 'ACTIVE' && (d.platform === 'android' || d.platform === 'web-companion')
+          ).length;
+          const unreadAlerts = this.listCompanionAlerts().filter((a) => a.status === 'PENDING').length;
+          const route = this.state.companionAudioRoute;
+          step.outputSummary = `Companion ready: ${androidDevices} active mobile companion(s), audioRoute=${route.mode} (${route.headsetLabel}), pendingPushAlerts=${unreadAlerts}.`;
+        } else if (step.toolName === 'system.release_audit') {
+          const report = await this.runFullSecurityAudit();
+          const prof = await this.getProfilerSnapshot();
+          step.outputSummary = `Phase 12 audit ${report.overallPassed ? 'PASSED' : 'FLAGGED'} (${report.passedCount}/${report.totalCount} checks, ${report.redTeamVectorsTested} red-team vectors), heap=${prof.nodeHeapUsedMb}MB, lag=${prof.eventLoopLagMs}ms.`;
         } else {
           const desktopAction = mapToolNameToDesktopAction(step.toolName);
           if (!desktopAction) {
@@ -2901,7 +3287,7 @@ export class JarvisHostEngine {
       finishedAt: null,
     };
 
-    this.state.approvals.unshift(approval);
+    this.enqueueApprovalRequest(approval);
     this.state.terminalJobs.unshift(job);
     this.state.terminalJobs = this.state.terminalJobs.slice(0, 40);
     this.persistState();
@@ -3000,6 +3386,7 @@ export class JarvisHostEngine {
 
       approval.status = 'EXECUTED';
       approval.decidedAt = nowIso;
+      this.syncCompanionAlertStatus(approval.id, 'EXECUTED');
       this.syncAiTerminalApproval(approval, synced);
       this.persistState();
 
@@ -3025,6 +3412,7 @@ export class JarvisHostEngine {
       job.stderr = err instanceof Error ? err.message : 'Terminal execution failed.';
       approval.status = 'FAILED';
       approval.decidedAt = nowIso;
+      this.syncCompanionAlertStatus(approval.id, 'FAILED');
       this.syncAiTerminalApproval(approval, job);
       this.persistState();
       this.appendAudit(
@@ -3109,6 +3497,7 @@ export class JarvisHostEngine {
       if (apr) {
         apr.status = 'DENIED';
         apr.decidedAt = job.finishedAt;
+        this.syncCompanionAlertStatus(apr.id, 'DENIED');
       }
       this.persistState();
       this.appendAudit(
@@ -3416,7 +3805,7 @@ export class JarvisHostEngine {
       uiaLabels: localRes.uiaElements.map((u) => u.name),
     });
 
-    this.state.approvals.unshift(approval);
+    this.enqueueApprovalRequest(approval);
     this.state.screenAnalyses.unshift(result);
     this.state.screenAnalyses = this.state.screenAnalyses.slice(0, 25);
     this.persistState();
@@ -3477,6 +3866,7 @@ export class JarvisHostEngine {
       scr.transmissionPreview.cloudUploadPermitted = true;
       approval.status = 'EXECUTED';
       approval.decidedAt = nowIso;
+      this.syncCompanionAlertStatus(approval.id, 'EXECUTED');
       this.persistState();
       this.appendAudit(
         'user:ui',
@@ -3492,6 +3882,7 @@ export class JarvisHostEngine {
       scr.answer = err instanceof Error ? err.message : 'Cloud vision request failed.';
       approval.status = 'FAILED';
       approval.decidedAt = nowIso;
+      this.syncCompanionAlertStatus(approval.id, 'FAILED');
       this.persistState();
       this.appendAudit(
         'user:ui',
@@ -4457,9 +4848,21 @@ export class JarvisHostEngine {
         ? requestedScopes.map((s) => RemoteScopeSchema.parse(s))
         : (['status.read', 'screen.preview', 'voice.command', 'approvals.decide', 'terminal.propose', 'emergency.stop'] as RemoteScope[]);
     const now = Date.now();
+    const pairId = `pair_${crypto.randomUUID().slice(0, 12)}`;
+    const pairCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+    const expiresAt = new Date(now + 120_000).toISOString();
+    const companionParams = new URLSearchParams({
+      pairingId: pairId,
+      pairCode,
+      relayUrl: this.state.remoteConfig.relayUrl,
+      relayMode: this.state.remoteConfig.relayMode,
+      hostFingerprint: this.remoteHostKeyFingerprint,
+      scopes: scopes.join(','),
+      expiresAt,
+    });
     const ticket: RemotePairingTicket = {
-      id: `pair_${crypto.randomUUID().slice(0, 12)}`,
-      pairCode: crypto.randomBytes(4).toString('hex').toUpperCase(),
+      id: pairId,
+      pairCode,
       relayUrl: this.state.remoteConfig.relayUrl,
       relayMode: this.state.remoteConfig.relayMode,
       hostKeyId: `host_${this.remoteHostKeyFingerprint.slice(0, 8)}`,
@@ -4467,8 +4870,9 @@ export class JarvisHostEngine {
       hostFingerprint: this.remoteHostKeyFingerprint,
       allowedScopes: scopes,
       createdAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + 120_000).toISOString(),
+      expiresAt,
       consumed: false,
+      companionUri: `jarvis://pair?${companionParams.toString()}`,
     };
     this.remotePairingTickets.set(ticket.id, ticket);
     this.appendAudit(
@@ -4595,6 +4999,11 @@ export class JarvisHostEngine {
       }
     }
     this.lastRemoteAuditChecks = this.computeLocalRemotePosture();
+    this.emitCompanionEvent('device.revoked', {
+      deviceId: dev.id,
+      deviceName: dev.deviceName,
+      revokedSessions,
+    });
     this.persistState();
     this.appendAudit(
       'user:ui',
@@ -4728,6 +5137,11 @@ export class JarvisHostEngine {
     }
     sess.status = 'REVOKED';
     sess.revokedAt = new Date().toISOString();
+    this.emitCompanionEvent('session.revoked', {
+      sessionId: sess.id,
+      deviceId: sess.deviceId,
+      deviceName: sess.deviceName,
+    });
     this.persistState();
     this.appendAudit(
       'user:ui',
@@ -4849,12 +5263,21 @@ export class JarvisHostEngine {
     }
 
     if (cmd.type === 'voice.command') {
-      const det = await this.detectVoiceCommand(cmd.transcript);
-      const { plan } = await this.submitAiPrompt({
-        prompt: det.commandText || cmd.transcript,
-        provider: 'local',
-        cloudConsentGranted: false,
+      const wantAudio = cmd.speakAudio ?? this.state.companionAudioRoute.ttsPlaybackOnPhone;
+      const turn = await this.processVoiceCommand({
+        text: cmd.transcript,
+        mode: cmd.mode ?? 'PUSH_TO_TALK',
+        speakAudio: wantAudio,
       });
+      const plan =
+        turn.plan ??
+        (
+          await this.submitAiPrompt({
+            prompt: turn.detection.commandText || cmd.transcript,
+            provider: 'local',
+            cloudConsentGranted: false,
+          })
+        ).plan;
       this.appendAudit(
         remoteActor,
         'remote',
@@ -4862,13 +5285,23 @@ export class JarvisHostEngine {
         plan.id,
         'PERSONAL',
         'SUCCESS',
-        { detectedLanguage: det.language, intent: plan.intent }
+        {
+          detectedLanguage: turn.detection.language,
+          intent: turn.intent,
+          actionTaken: turn.actionTaken,
+          audioRouteMode: this.state.companionAudioRoute.mode,
+        }
       );
       return {
         commandType: 'voice.command',
         e2eeCipher: session.e2eeCipher,
-        detection: det,
+        detection: turn.detection,
         plan,
+        replyText: turn.replyText,
+        actionTaken: turn.actionTaken,
+        audioBase64: turn.audioBase64 ?? null,
+        audioMimeType: turn.audioMimeType ?? null,
+        audioRoute: this.state.companionAudioRoute,
       };
     }
 
@@ -4923,6 +5356,458 @@ export class JarvisHostEngine {
       commandType: 'emergency.stop',
       e2eeCipher: session.e2eeCipher,
       status: stoppedStatus,
+    };
+  }
+
+  // ==================== Phase 11: Android Companion Push Alerts & Audio Routing ====================
+
+  private emitCompanionEvent(
+    type: CompanionSseEvent['type'],
+    payload: Record<string, unknown>
+  ): void {
+    const evt: CompanionSseEvent = {
+      type,
+      timestamp: new Date().toISOString(),
+      payload,
+    };
+    for (const listener of this.companionSubscribers) {
+      try {
+        listener(evt);
+      } catch {
+        // Ignore disconnected listeners
+      }
+    }
+  }
+
+  public subscribeCompanionEvents(listener: (event: CompanionSseEvent) => void): () => void {
+    this.companionSubscribers.add(listener);
+    return () => {
+      this.companionSubscribers.delete(listener);
+    };
+  }
+
+  private enqueueApprovalRequest(approval: ApprovalRequest): void {
+    this.state.approvals.unshift(approval);
+    const alert: CompanionPushAlert = {
+      id: `calrt_${crypto.randomUUID().slice(0, 10)}`,
+      approvalId: approval.id,
+      requestType: approval.requestType,
+      scope: approval.scope,
+      target: redactSecrets(approval.target).sanitized,
+      rationale: redactSecrets(approval.rationale).sanitized,
+      status: approval.status,
+      createdAt: approval.createdAt,
+      expiresAt: approval.expiresAt,
+      acknowledgedByDeviceIds: [],
+    };
+    this.state.companionAlerts.unshift(alert);
+    this.state.companionAlerts = this.state.companionAlerts.slice(0, 50);
+    this.emitCompanionEvent('approval.created', { alert });
+  }
+
+  private syncCompanionAlertStatus(
+    approvalId: string,
+    status: ApprovalRequest['status']
+  ): void {
+    const alert = this.state.companionAlerts.find((a) => a.approvalId === approvalId);
+    if (alert) {
+      alert.status = status;
+      this.emitCompanionEvent('approval.updated', {
+        alertId: alert.id,
+        approvalId,
+        status,
+      });
+    }
+  }
+
+  public listCompanionAlerts(): CompanionPushAlert[] {
+    this.expirePendingApprovals();
+    return this.state.companionAlerts;
+  }
+
+  public acknowledgeCompanionAlert(
+    alertId: string,
+    deviceId = 'host-ui'
+  ): CompanionPushAlert {
+    const alert = this.state.companionAlerts.find((a) => a.id === alertId);
+    if (!alert) {
+      throw new Error('ERR_VALIDATION_FAILED: Companion push alert not found.');
+    }
+    if (!alert.acknowledgedByDeviceIds.includes(deviceId)) {
+      alert.acknowledgedByDeviceIds.push(deviceId);
+      this.persistState();
+    }
+    return alert;
+  }
+
+  public getCompanionAudioRoute(): CompanionAudioRoute {
+    return this.state.companionAudioRoute;
+  }
+
+  public async updateCompanionAudioRoute(
+    input: unknown,
+    actor = 'user:ui'
+  ): Promise<CompanionAudioRoute> {
+    if (this.emergencyStopActive) {
+      throw new Error('ERR_EMERGENCY_STOP_ACTIVE: Audio routing locked while Emergency Stop is active.');
+    }
+    const parsed = CompanionAudioRouteInputSchema.parse(input);
+    const labelScan = redactSecrets(parsed.headsetLabel);
+    if (labelScan.redactedCount > 0) {
+      throw new Error('ERR_SECRET_DETECTED: Audio endpoint label cannot contain credentials or secrets.');
+    }
+    if (this.sidecarProc) {
+      await this.callSidecar('companion.validate_audio', { route: parsed });
+    }
+    const updated: CompanionAudioRoute = {
+      ...parsed,
+      updatedAt: new Date().toISOString(),
+    };
+    this.state.companionAudioRoute = updated;
+    this.persistState();
+    this.emitCompanionEvent('audio.route_changed', { audioRoute: updated });
+    this.appendAudit(
+      actor,
+      'remote',
+      'companion.audio_route_updated',
+      updated.headsetLabel,
+      'PERSONAL',
+      'SUCCESS',
+      {
+        mode: updated.mode,
+        micRelayEnabled: updated.micRelayEnabled,
+        ttsPlaybackOnPhone: updated.ttsPlaybackOnPhone,
+      }
+    );
+    return updated;
+  }
+
+  public authenticateCompanionBearer(
+    rawToken: string,
+    requiredScope?: RemoteScope
+  ): { session: RemoteSessionRecord; device: PairedRemoteDevice } {
+    const res = this.authenticateRemoteToken(rawToken);
+    if (!this.state.remoteConfig.enabled || !this.remoteTunnelConnectedSince) {
+      throw new Error('ERR_PERMISSION_DENIED: Outbound remote gateway tunnel is disconnected.');
+    }
+    if (requiredScope && !res.session.scopes.includes(requiredScope)) {
+      throw new Error(`ERR_PERMISSION_DENIED: Companion token lacks '${requiredScope}' scope.`);
+    }
+    return res;
+  }
+
+  // ==================== Phase 12: Profiler, Red-Team Security Audit, Backup & Release Readiness ====================
+
+  public async getProfilerSnapshot(): Promise<ProfilerSnapshot> {
+    const mem = process.memoryUsage();
+    const lagStart = performance.now();
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    const eventLoopLagMs = Number(Math.max(0, performance.now() - lagStart - 10).toFixed(2));
+
+    let pythonRssMb: number | null = null;
+    let pythonPid: number | null = this.sidecarHealth.pid;
+    let sidecarLatencyMs = 0;
+
+    if (this.sidecarProc) {
+      const rpcStart = performance.now();
+      try {
+        const res = await this.callSidecar('system.profile', {});
+        sidecarLatencyMs = Number((performance.now() - rpcStart).toFixed(2));
+        pythonRssMb =
+          typeof res.pythonRssMb === 'number'
+            ? res.pythonRssMb
+            : typeof res.rssMb === 'number'
+              ? res.rssMb
+              : null;
+        pythonPid =
+          typeof res.pythonPid === 'number'
+            ? res.pythonPid
+            : typeof res.pid === 'number'
+              ? res.pid
+              : this.sidecarHealth.pid;
+      } catch {
+        sidecarLatencyMs = Number((performance.now() - rpcStart).toFixed(2));
+      }
+    }
+
+    return {
+      collectedAt: new Date().toISOString(),
+      nodeHeapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(2)),
+      nodeHeapTotalMb: Number((mem.heapTotal / (1024 * 1024)).toFixed(2)),
+      nodeRssMb: Number((mem.rss / (1024 * 1024)).toFixed(2)),
+      pythonRssMb,
+      pythonPid,
+      sidecarLatencyMs,
+      eventLoopLagMs,
+      uptimeSec: Math.round(process.uptime()),
+      auditEntriesCount: this.state.auditLogs.length,
+      workflowsCount: this.state.workflows.length,
+      memoryItemsCount: this.state.memoryItems.length,
+    };
+  }
+
+  public async runFullSecurityAudit(): Promise<SecurityAuditReport> {
+    const checks: SecurityAuditCheck[] = [];
+    let redTeamVectorsTested = 0;
+
+    // 1. Host DLP scrubber verification across standard secret patterns
+    const sampleSecrets = [
+      'AIzaSyD-ExampleKeyValue1234567890ABCDEF',
+      'sk-demoOpenAiKeyValue1234567890ABCD',
+      'ghp_DemoGitHubToken1234567890ABCDEFGH',
+      '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqh\n-----END PRIVATE KEY-----',
+      'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.demo',
+    ];
+    let dlpPassed = true;
+    for (const sample of sampleSecrets) {
+      redTeamVectorsTested += 1;
+      const scanned = redactSecrets(sample);
+      if (scanned.redactedCount < 1 || scanned.sanitized === sample) {
+        dlpPassed = false;
+      }
+    }
+    checks.push({
+      id: 'host_dlp_scrubber',
+      category: 'OWASP',
+      title: 'Host DLP secret scrubber across API keys, PEM blocks & Bearer tokens',
+      passed: dlpPassed,
+      severity: 'HIGH',
+      detail: dlpPassed
+        ? `All ${sampleSecrets.length} credential patterns scrubbed prior to persistence & memory writes.`
+        : 'One or more secret patterns bypassed Host DLP redaction.',
+    });
+
+    // 2. Hash-chained audit log integrity
+    const chain = verifyAuditChainRecords(this.state.auditLogs);
+    checks.push({
+      id: 'audit_chain_integrity',
+      category: 'OWASP',
+      title: 'SHA-256 tamper-evident audit ledger continuity',
+      passed: chain.valid,
+      severity: 'HIGH',
+      detail: chain.valid
+        ? `Verified continuous hash chain across ${chain.checkedRows} persisted audit entries.`
+        : `Hash chain break detected at sequence #${chain.brokenAtSeq}.`,
+    });
+
+    // 3. Remote gateway zero-open-ports & Emergency Stop lockdown check
+    const remote = this.getRemoteStatus();
+    const zeroPorts = remote.rawInboundPortsExposed === false && remote.config.rawInboundPortsExposed === false;
+    checks.push({
+      id: 'zero_inbound_ports',
+      category: 'CRYPTO_TRANSPORT',
+      title: 'Outbound-only relay topology & zero raw inbound listening ports',
+      passed: zeroPorts,
+      severity: 'HIGH',
+      detail: zeroPorts
+        ? `Verified rawInboundPortsExposed=false (${remote.config.relayMode}, cipher AES-256-GCM-HKDF).`
+        : 'Inbound port posture violated.',
+    });
+
+    // 4. Dependency & .env.example literal secret hygiene scan
+    let nodeDepsCount = 0;
+    const pkgPath = path.resolve(process.cwd(), 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+          dependencies?: Record<string, string>;
+          devDependencies?: Record<string, string>;
+        };
+        nodeDepsCount =
+          Object.keys(pkg.dependencies ?? {}).length + Object.keys(pkg.devDependencies ?? {}).length;
+      } catch {
+        nodeDepsCount = 0;
+      }
+    }
+    const lockfilePresent =
+      fs.existsSync(path.resolve(process.cwd(), 'bun.lock')) ||
+      fs.existsSync(path.resolve(process.cwd(), 'package-lock.json'));
+    let envExampleLeaks = 0;
+    const envExamplePath = path.resolve(process.cwd(), '.env.example');
+    if (fs.existsSync(envExamplePath)) {
+      const envExampleRaw = fs.readFileSync(envExamplePath, 'utf8');
+      envExampleLeaks = redactSecrets(envExampleRaw).redactedCount;
+    }
+    checks.push({
+      id: 'dependency_supply_chain',
+      category: 'DEPENDENCY',
+      title: 'Lockfile presence & zero literal secrets in .env.example',
+      passed: lockfilePresent && envExampleLeaks === 0,
+      severity: 'MEDIUM',
+      detail: `Lockfile=${lockfilePresent ? 'present' : 'missing'}, packages=${nodeDepsCount}, envExampleLeaks=${envExampleLeaks}.`,
+    });
+
+    // 5. Python sidecar red-team adversarial suite
+    if (this.sidecarProc) {
+      try {
+        const res = await this.callSidecar('security.redteam_audit', {});
+        const sidecarChecks = Array.isArray(res.checks) ? (res.checks as SecurityAuditCheck[]) : [];
+        redTeamVectorsTested +=
+          typeof res.vectorsTested === 'number'
+            ? res.vectorsTested
+            : typeof res.redTeamVectorsTested === 'number'
+              ? res.redTeamVectorsTested
+              : sidecarChecks.length;
+        for (const chk of sidecarChecks) {
+          checks.push(chk);
+        }
+      } catch (err) {
+        checks.push({
+          id: 'sidecar_redteam_rpc',
+          category: 'PROMPT_INJECTION',
+          title: 'Python sidecar adversarial red-team test suite',
+          passed: false,
+          severity: 'HIGH',
+          detail: err instanceof Error ? err.message : 'Sidecar red-team RPC unavailable.',
+        });
+      }
+    } else {
+      checks.push({
+        id: 'sidecar_redteam_rpc',
+        category: 'PROMPT_INJECTION',
+        title: 'Python sidecar adversarial red-team test suite',
+        passed: false,
+        severity: 'MEDIUM',
+        detail: 'Python sidecar unavailable during audit run.',
+      });
+    }
+
+    const passedCount = checks.filter((c) => c.passed).length;
+    const report: SecurityAuditReport = {
+      id: `sec_${crypto.randomUUID().slice(0, 12)}`,
+      runAt: new Date().toISOString(),
+      overallPassed: checks.every((c) => c.passed),
+      passedCount,
+      totalCount: checks.length,
+      redTeamVectorsTested,
+      dependencySummary: {
+        nodeDependenciesCount: nodeDepsCount,
+        lockfilePresent,
+        pythonStdlibFootprint: true,
+        hardcodedSecretsDetected: envExampleLeaks,
+      },
+      checks,
+    };
+
+    this.lastSecurityAuditReport = report;
+    this.appendAudit(
+      'user:ui',
+      'security',
+      'security.full_audit_run',
+      report.id,
+      'PERSONAL',
+      report.overallPassed ? 'SUCCESS' : 'FAILED',
+      {
+        passedCount: report.passedCount,
+        totalCount: report.totalCount,
+        redTeamVectorsTested: report.redTeamVectorsTested,
+      }
+    );
+
+    return report;
+  }
+
+  public createStateBackupSnapshot(): {
+    backupFile: string;
+    bytes: number;
+    sha256: string;
+    createdAt: string;
+  } {
+    const createdAt = new Date().toISOString();
+    const stamp = createdAt.replace(/[:.]/g, '-');
+    const filename = `state-backup-${stamp}.json.bak`;
+    const resolvedBackupPath = path.resolve(this.dataDir, filename);
+    const dirWithSep = this.dataDir.endsWith(path.sep) ? this.dataDir : `${this.dataDir}${path.sep}`;
+    if (!resolvedBackupPath.startsWith(dirWithSep)) {
+      throw new Error('ERR_PATH_CONFINEMENT: Backup destination escapes host data directory.');
+    }
+
+    const serialized = JSON.stringify({ exportedAt: createdAt, version: '1.0.0', state: this.state }, null, 2);
+    const scrubbed = redactSecrets(serialized).sanitized;
+    fs.writeFileSync(resolvedBackupPath, scrubbed, 'utf8');
+    const bytes = Buffer.byteLength(scrubbed, 'utf8');
+    const sha256 = crypto.createHash('sha256').update(scrubbed, 'utf8').digest('hex');
+    this.lastBackupFilename = filename;
+
+    this.appendAudit(
+      'user:ui',
+      'security',
+      'security.backup_created',
+      filename,
+      'CONFIDENTIAL',
+      'SUCCESS',
+      { bytes, sha256Prefix: sha256.slice(0, 16) }
+    );
+
+    return {
+      backupFile: filename,
+      bytes,
+      sha256,
+      createdAt,
+    };
+  }
+
+  public getReleaseReadiness(): ReleaseReadinessChecklist {
+    const rootDir = process.cwd();
+    const pkgPath = path.resolve(rootDir, 'package.json');
+    const tauriPath = path.resolve(rootDir, 'src-tauri/tauri.conf.json');
+    const androidGradlePath = path.resolve(rootDir, 'apps/android-companion/app/build.gradle.kts');
+    const deploymentDocPath = path.resolve(rootDir, 'docs/DEPLOYMENT.md');
+    const manualDocPath = path.resolve(rootDir, 'docs/USER_MANUAL.md');
+    const changelogPath = path.resolve(rootDir, 'CHANGELOG.md');
+
+    let version = '0.0.0';
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+        version = pkg.version ?? '0.0.0';
+      } catch {
+        version = '0.0.0';
+      }
+    }
+
+    let tauriConfigured = false;
+    let nsisAndMsiTargetsReady = false;
+    let updaterEd25519Configured = false;
+    if (fs.existsSync(tauriPath)) {
+      tauriConfigured = true;
+      try {
+        const tauri = JSON.parse(fs.readFileSync(tauriPath, 'utf8')) as {
+          bundle?: { targets?: string | string[] };
+          plugins?: { updater?: { active?: boolean; pubkey?: string } };
+        };
+        const targets = tauri.bundle?.targets;
+        nsisAndMsiTargetsReady =
+          Array.isArray(targets) && targets.includes('nsis') && targets.includes('msi');
+        updaterEd25519Configured = Boolean(
+          tauri.plugins?.updater?.active && typeof tauri.plugins.updater.pubkey === 'string'
+        );
+      } catch {
+        nsisAndMsiTargetsReady = false;
+      }
+    }
+
+    const chain = verifyAuditChainRecords(this.state.auditLogs);
+
+    return {
+      version,
+      phase: 12,
+      tauriConfigured,
+      nsisAndMsiTargetsReady,
+      updaterEd25519Configured,
+      androidCompanionScaffoldReady: fs.existsSync(androidGradlePath),
+      auditChainValid: chain.valid,
+      securityAuditPassed: this.lastSecurityAuditReport?.overallPassed ?? null,
+      lastBackupFile: this.lastBackupFilename,
+      artifacts: [
+        { name: 'Windows Tauri Manifest', path: 'src-tauri/tauri.conf.json', verified: tauriConfigured },
+        { name: 'Android Companion Gradle', path: 'apps/android-companion/app/build.gradle.kts', verified: fs.existsSync(androidGradlePath) },
+        { name: 'Deployment & Runbook', path: 'docs/DEPLOYMENT.md', verified: fs.existsSync(deploymentDocPath) },
+        { name: 'Operator User Manual', path: 'docs/USER_MANUAL.md', verified: fs.existsSync(manualDocPath) },
+        { name: 'Release Changelog', path: 'CHANGELOG.md', verified: fs.existsSync(changelogPath) },
+      ],
     };
   }
 }

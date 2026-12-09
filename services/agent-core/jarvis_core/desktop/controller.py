@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
 import subprocess
 import sys
+import urllib.parse
+import webbrowser
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -71,6 +76,136 @@ def normalized_to_monitor_px(nx: float, ny: float, monitor: MonitorState) -> tup
     return (px, py)
 
 
+_APP_CATALOG: dict[str, dict[str, Any]] = {
+    "chrome": {
+        "displayName": "Google Chrome",
+        "executable": "chrome.exe",
+        "isBrowser": True,
+        "whichBins": ["chrome", "google-chrome", "chromium", "chromium-browser"],
+        "winPaths": [
+            r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+            r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+            r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
+        ],
+    },
+    "brave": {
+        "displayName": "Brave Browser",
+        "executable": "brave.exe",
+        "isBrowser": True,
+        "whichBins": ["brave", "brave-browser"],
+        "winPaths": [
+            r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"%LocalAppData%\BraveSoftware\Brave-Browser\Application\brave.exe",
+        ],
+    },
+    "firefox": {
+        "displayName": "Mozilla Firefox",
+        "executable": "firefox.exe",
+        "isBrowser": True,
+        "whichBins": ["firefox"],
+        "winPaths": [
+            r"%ProgramFiles%\Mozilla Firefox\firefox.exe",
+            r"%ProgramFiles(x86)%\Mozilla Firefox\firefox.exe",
+            r"%LocalAppData%\Mozilla Firefox\firefox.exe",
+        ],
+    },
+    "edge": {
+        "displayName": "Microsoft Edge",
+        "executable": "msedge.exe",
+        "isBrowser": True,
+        "whichBins": ["msedge", "microsoft-edge", "microsoft-edge-stable"],
+        "winPaths": [
+            r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+            r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+            r"%LocalAppData%\Microsoft\Edge\Application\msedge.exe",
+        ],
+    },
+    "opera": {
+        "displayName": "Opera Browser",
+        "executable": "opera.exe",
+        "isBrowser": True,
+        "whichBins": ["opera"],
+        "winPaths": [
+            r"%LocalAppData%\Programs\Opera\opera.exe",
+            r"%ProgramFiles%\Opera\opera.exe",
+        ],
+    },
+    "safari": {
+        "displayName": "Safari",
+        "executable": "safari.exe",
+        "isBrowser": True,
+        "whichBins": ["safari"],
+        "winPaths": [],
+    },
+    "vscode": {
+        "displayName": "Visual Studio Code",
+        "executable": "code.exe",
+        "isBrowser": False,
+        "whichBins": ["code", "code.exe"],
+        "winPaths": [
+            r"%LocalAppData%\Programs\Microsoft VS Code\Code.exe",
+            r"%ProgramFiles%\Microsoft VS Code\Code.exe",
+        ],
+    },
+    "notepad": {
+        "displayName": "Notepad",
+        "executable": "notepad.exe",
+        "isBrowser": False,
+        "whichBins": ["notepad.exe", "notepad", "gedit", "kate", "mousepad"],
+        "winPaths": [r"%SystemRoot%\System32\notepad.exe", r"%SystemRoot%\notepad.exe"],
+    },
+    "terminal": {
+        "displayName": "Windows Terminal",
+        "executable": "wt.exe",
+        "isBrowser": False,
+        "whichBins": ["wt.exe", "wt", "gnome-terminal", "konsole", "xfce4-terminal", "x-terminal-emulator"],
+        "winPaths": [r"%LocalAppData%\Microsoft\WindowsApps\wt.exe"],
+    },
+    "explorer": {
+        "displayName": "File Explorer",
+        "executable": "explorer.exe",
+        "isBrowser": False,
+        "whichBins": ["explorer.exe", "nautilus", "dolphin", "thunar"],
+        "winPaths": [r"%SystemRoot%\explorer.exe"],
+    },
+    "calc": {
+        "displayName": "Calculator",
+        "executable": "calc.exe",
+        "isBrowser": False,
+        "whichBins": ["calc.exe", "gnome-calculator", "kcalc"],
+        "winPaths": [r"%SystemRoot%\System32\calc.exe"],
+    },
+}
+
+
+def _normalize_app_key(raw: str) -> str:
+    low = (raw or "").strip().lower()
+    if "chrome" in low:
+        return "chrome"
+    if "brave" in low:
+        return "brave"
+    if "firefox" in low:
+        return "firefox"
+    if "edge" in low or "msedge" in low:
+        return "edge"
+    if "opera" in low:
+        return "opera"
+    if "safari" in low:
+        return "safari"
+    if "code" in low:
+        return "vscode"
+    if "notep" in low or "notped" in low or "notpad" in low:
+        return "notepad"
+    if "terminal" in low or "wt.exe" in low:
+        return "terminal"
+    if "explorer" in low:
+        return "explorer"
+    if "calc" in low:
+        return "calc"
+    return re.sub(r"\.exe$", "", low)
+
+
 class DesktopController:
     def __init__(self) -> None:
         self._is_windows = sys.platform == "win32"
@@ -82,6 +217,106 @@ class DesktopController:
     @property
     def driver_mode(self) -> str:
         return "win32_native" if self._is_windows else "non_windows_dry_run"
+
+    def check_app_installed(self, app_name: str) -> dict[str, Any]:
+        key = _normalize_app_key(app_name)
+        meta = _APP_CATALOG.get(key)
+        bins = list(meta["whichBins"]) if meta else [app_name.strip()]
+        win_paths = list(meta["winPaths"]) if meta else []
+        resolved: str | None = None
+
+        for b in bins:
+            found = shutil.which(b)
+            if found:
+                resolved = found
+                break
+
+        if not resolved and self._is_windows:
+            for p in win_paths:
+                expanded = os.path.expandvars(p)
+                if expanded and os.path.exists(expanded):
+                    resolved = expanded
+                    break
+
+        installed_browsers: list[str] = []
+        for bkey, bmeta in _APP_CATALOG.items():
+            if not bmeta.get("isBrowser"):
+                continue
+            has_bin = any(shutil.which(cmd) for cmd in bmeta["whichBins"])
+            if not has_bin and self._is_windows:
+                has_bin = any(os.path.exists(os.path.expandvars(p)) for p in bmeta["winPaths"])
+            if has_bin:
+                installed_browsers.append(str(bmeta["displayName"]))
+
+        return {
+            "requested": app_name,
+            "key": key,
+            "displayName": meta["displayName"] if meta else app_name,
+            "executable": meta["executable"] if meta else app_name,
+            "installed": resolved is not None,
+            "resolvedPath": resolved,
+            "driverMode": self.driver_mode,
+            "installedBrowsers": installed_browsers,
+        }
+
+    def launch_browser_search(
+        self,
+        url: str,
+        browser_name: str | None = None,
+        emergency_stopped: bool = False,
+    ) -> dict[str, Any]:
+        if emergency_stopped:
+            raise PermissionError("ERR_EMERGENCY_STOP_ACTIVE: Browser search blocked during Emergency Stop.")
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("https", "http") or not parsed.netloc:
+            raise ValueError("ERR_VALIDATION_FAILED: Only valid http/https URLs are permitted.")
+
+        launched_natively = False
+        used_browser = "Default Browser"
+
+        if browser_name:
+            info = self.check_app_installed(browser_name)
+            used_browser = str(info["displayName"])
+            resolved = info.get("resolvedPath")
+            if not info.get("installed") or not resolved:
+                return {
+                    "installed": False,
+                    "launchedNatively": False,
+                    "browserName": used_browser,
+                    "url": url,
+                    "driverMode": self.driver_mode,
+                    "installedBrowsers": info.get("installedBrowsers", []),
+                }
+            if self._is_windows or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+                try:
+                    subprocess.Popen([str(resolved), url], shell=False)
+                    launched_natively = True
+                except Exception:
+                    launched_natively = False
+            self._last_action_result = f"web.search in {used_browser}: {url} [{self.driver_mode}]"
+            return {
+                "installed": True,
+                "launchedNatively": launched_natively,
+                "browserName": used_browser,
+                "url": url,
+                "driverMode": self.driver_mode,
+                "installedBrowsers": info.get("installedBrowsers", []),
+            }
+
+        if self._is_windows or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            try:
+                launched_natively = bool(webbrowser.open(url, new=2))
+            except Exception:
+                launched_natively = False
+        self._last_action_result = f"web.search in Default Browser: {url} [{self.driver_mode}]"
+        return {
+            "installed": True,
+            "launchedNatively": launched_natively,
+            "browserName": used_browser,
+            "url": url,
+            "driverMode": self.driver_mode,
+            "installedBrowsers": [],
+        }
 
     def _init_monitors(self) -> list[MonitorState]:
         if self._is_windows:
@@ -161,8 +396,10 @@ class DesktopController:
             return self.snapshot()
 
         if action == "mouse.scroll":
-            dy = int(params.get("deltaY", -120))
-            dx = int(params.get("deltaX", 0))
+            raw_dy = float(params.get("deltaY", -120))
+            raw_dx = float(params.get("deltaX", 0))
+            dy = int(round(-raw_dy * 1400)) if 0 < abs(raw_dy) < 1.0 else int(round(raw_dy))
+            dx = int(round(raw_dx * 1400)) if 0 < abs(raw_dx) < 1.0 else int(round(raw_dx))
             if self._is_windows:
                 self._win32_scroll(dy)
             self._last_action_result = f"mouse.scroll dx={dx}, dy={dy} [{self.driver_mode}]"
@@ -237,7 +474,9 @@ class DesktopController:
             if exe not in allowed_lower:
                 raise PermissionError(f"ERR_PERMISSION_DENIED: Executable '{exe}' is not in the application allowlist.")
             if self._is_windows:
-                subprocess.Popen([exe], shell=False)
+                info = self.check_app_installed(exe)
+                launch_target = str(info["resolvedPath"] or exe)
+                subprocess.Popen([launch_target], shell=False)
             self._last_action_result = f"app.launch '{exe}' authorized [{self.driver_mode}]"
             return self.snapshot()
 
