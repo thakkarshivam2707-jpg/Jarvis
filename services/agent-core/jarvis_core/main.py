@@ -20,10 +20,12 @@ from .brain import build_local_plan, list_tools, probe_ollama
 from .desktop.controller import DesktopController
 from .gesture.state_machine import GestureStateMachine
 from .remote import RemoteAccessGuard
+from .router import SharedCommandRouter
 from .screen import ScreenIntelligenceAnalyzer
 from .security import canonical_ipc_dumps, compute_hmac, verify_hmac
 from .security_audit import collect_profiler_snapshot, run_security_and_redteam_audit
 from .terminal import TerminalProcessManager
+from .vision.background_service import BackgroundGestureService
 from .vision.camera_manager import CameraLifecycleManager
 from .vision.landmarks import Landmark3D
 from .voice.manager import VoiceLifecycleManager
@@ -48,7 +50,13 @@ class SidecarRuntime:
         self._camera = CameraLifecycleManager()
         self._gesture_fsm = GestureStateMachine()
         self._desktop = DesktopController()
+        self._background_gesture = BackgroundGestureService(
+            camera=self._camera,
+            gesture_fsm=self._gesture_fsm,
+            desktop=self._desktop,
+        )
         self._voice = VoiceLifecycleManager()
+        self._router = SharedCommandRouter()
         self._screen = ScreenIntelligenceAnalyzer()
         self._automation = AutomationSidecarEngine()
         self._remote = RemoteAccessGuard()
@@ -68,17 +76,34 @@ class SidecarRuntime:
         tag = frame.get("hmac", "")
 
         if not isinstance(seq, int) or seq <= self._last_seq:
-            return self._error_response(msg_id, "ERR_AUTH_INVALID", "Invalid or replayed sequence number")
+            return self._error_response(
+                msg_id,
+                "ERR_AUTH_INVALID",
+                f"[SEQ_REPLAY] Invalid or replayed sequence number (got={seq}, last={self._last_seq})",
+            )
 
-        canonical = canonical_ipc_dumps(
-            {"id": msg_id, "seq": seq, "method": method, "payload": payload}
-        )
+        try:
+            canonical = canonical_ipc_dumps(
+                {"id": msg_id, "seq": seq, "method": method, "payload": payload}
+            )
+        except ValueError as exc:
+            return self._error_response(
+                msg_id,
+                "ERR_VALIDATION_FAILED",
+                f"[CANONICAL_SERIALIZATION] {exc}",
+            )
+
         if not isinstance(tag, str) or not verify_hmac(self._secret, canonical, tag):
+            tag_len = len(tag) if isinstance(tag, str) else 0
             sys.stderr.write(
-                f"[jarvis-sidecar] HMAC verification failed for method={method} seq={seq} id={msg_id}\n"
+                f"[jarvis-sidecar] [REQUEST_VERIFY] HMAC verification failed for method={method} seq={seq} id={msg_id} canonicalBytes={len(canonical)} tagLen={tag_len}\n"
             )
             sys.stderr.flush()
-            return self._error_response(msg_id, "ERR_AUTH_INVALID", "HMAC verification failed")
+            return self._error_response(
+                msg_id,
+                "ERR_AUTH_INVALID",
+                f"[REQUEST_VERIFY] HMAC verification failed for method={method} seq={seq} (tagLen={tag_len}, canonicalBytes={len(canonical)})",
+            )
 
         self._last_seq = seq
 
@@ -109,9 +134,7 @@ class SidecarRuntime:
 
         if method == "core.emergency_stop":
             self._emergency_stopped = True
-            self._camera.stop()
-            self._gesture_fsm.reset()
-            self._desktop.release_all_inputs()
+            self._background_gesture.stop(reason="EMERGENCY_STOP")
             self._voice.stop_mic()
             halted_procs = self._terminal.cancel_all()
             return self._ok_response(
@@ -132,21 +155,59 @@ class SidecarRuntime:
                 {"emergencyStopped": False},
             )
 
+        if method == "core.shutdown":
+            bg_status = self._background_gesture.stop(reason="SHUTDOWN")
+            self._voice.stop_mic()
+            self._desktop.release_all_inputs()
+            halted_procs = self._terminal.cancel_all()
+            return self._ok_response(
+                msg_id,
+                {
+                    "shutdown": True,
+                    "cameraActive": bg_status["activeCamera"],
+                    "micActive": self._voice.mic_active,
+                    "inputsReleased": True,
+                    "haltedTasks": halted_procs,
+                },
+            )
+
         if method == "vision.status":
             return self._ok_response(msg_id, self._camera.status())
+
+        if method == "vision.background_state":
+            if any(
+                k in payload
+                for k in ("globalGestureControl", "activeCamera", "backgroundOperation")
+            ):
+                res = self._background_gesture.update_switches(
+                    global_gesture_control=payload.get("globalGestureControl"),
+                    active_camera=payload.get("activeCamera"),
+                    background_operation=payload.get("backgroundOperation"),
+                    emergency_stopped=self._emergency_stopped,
+                )
+            else:
+                res = self._background_gesture.status()
+            return self._ok_response(msg_id, res)
 
         if method == "vision.start_camera":
             device_index = int(payload.get("deviceIndex", 0))
             device_label = str(payload.get("deviceLabel", "Local Webcam"))
             try:
-                res = self._camera.start(device_index, device_label, self._emergency_stopped)
-                return self._ok_response(msg_id, res)
+                self._background_gesture.start(
+                    device_index=device_index,
+                    device_label=device_label,
+                    emergency_stopped=self._emergency_stopped,
+                    global_gesture_control=bool(payload.get("globalGestureControl", True)),
+                    background_operation=bool(payload.get("backgroundOperation", True)),
+                )
+                return self._ok_response(msg_id, self._camera.status())
             except PermissionError as exc:
-                return self._error_response(msg_id, "ERR_EMERGENCY_STOP_ACTIVE", str(exc))
+                msg = str(exc)
+                code = "ERR_LOCK_SCREEN_ACTIVE" if "ERR_LOCK_SCREEN_ACTIVE" in msg else "ERR_EMERGENCY_STOP_ACTIVE"
+                return self._error_response(msg_id, code, msg)
 
         if method == "vision.stop_camera":
-            self._desktop.release_all_inputs()
-            self._gesture_fsm.reset()
+            self._background_gesture.stop(reason="STOPPED")
             return self._ok_response(msg_id, self._camera.stop())
 
         if method == "vision.calibrate":
@@ -168,7 +229,7 @@ class SidecarRuntime:
                         global_desktop_control=payload.get("globalDesktopControl"),
                         stabilization_window_frames=payload.get("stabilizationWindowFrames"),
                     )
-                else:
+                elif isinstance(payload.get("landmarks"), list) and len(payload.get("landmarks")) > 0:
                     cal = self._camera.calibrate_from_landmarks(
                         raw_landmarks=payload.get("landmarks"),
                         mirrored=payload.get("mirrored"),
@@ -176,6 +237,25 @@ class SidecarRuntime:
                         min_detection_confidence=payload.get("minDetectionConfidence"),
                         min_tracking_confidence=payload.get("minTrackingConfidence"),
                         roi_padding=payload.get("roiPadding"),
+                        device_id=payload.get("deviceId"),
+                        device_label=payload.get("deviceLabel"),
+                        pointer_sensitivity=payload.get("pointerSensitivity"),
+                        target_monitor_id=payload.get("targetMonitorId"),
+                        global_desktop_control=payload.get("globalDesktopControl"),
+                        stabilization_window_frames=payload.get("stabilizationWindowFrames"),
+                    )
+                else:
+                    cal = self._camera.restore_or_update_settings(
+                        mirrored=payload.get("mirrored"),
+                        max_hands=payload.get("maxHands"),
+                        min_detection_confidence=payload.get("minDetectionConfidence"),
+                        min_tracking_confidence=payload.get("minTrackingConfidence"),
+                        roi_padding=payload.get("roiPadding"),
+                        neutral_palm_span=payload.get("neutralPalmSpan"),
+                        calibrated_at=payload.get("calibratedAt"),
+                        calibration_sample_count=payload.get("calibrationSampleCount"),
+                        calibration_rejected_count=payload.get("calibrationRejectedCount"),
+                        calibration_variance=payload.get("calibrationVariance"),
                         device_id=payload.get("deviceId"),
                         device_label=payload.get("deviceLabel"),
                         pointer_sensitivity=payload.get("pointerSensitivity"),
@@ -224,10 +304,29 @@ class SidecarRuntime:
                 action_overrides=payload.get("actionOverrides"),
                 tracking_confidence=float(payload.get("trackingConfidence", 1.0 if hands else 0.0)),
             )
+            self._background_gesture.record_frame_evaluation(res)
             return self._ok_response(msg_id, res)
 
         if method == "desktop.status":
             return self._ok_response(msg_id, self._desktop.snapshot())
+
+        if method == "desktop.active_context":
+            return self._ok_response(msg_id, self._desktop.get_active_window_context())
+
+        if method == "desktop.lock_status":
+            return self._ok_response(msg_id, {"isLockScreen": self._desktop.is_workstation_locked()})
+
+        if method == "desktop.set_test_context":
+            try:
+                ctx = self._desktop.set_test_context(
+                    active_title=payload.get("activeTitle"),
+                    active_process=payload.get("activeProcess"),
+                    is_lock_screen=payload.get("isLockScreen"),
+                    virtual_desktop_id=payload.get("virtualDesktopId"),
+                )
+                return self._ok_response(msg_id, ctx)
+            except PermissionError as exc:
+                return self._error_response(msg_id, "ERR_PERMISSION_DENIED", str(exc))
 
         if method == "desktop.check_app":
             app_name = str(payload.get("appName", "")).strip()
@@ -264,8 +363,14 @@ class SidecarRuntime:
                 return self._ok_response(msg_id, snap)
             except PermissionError as exc:
                 msg = str(exc)
-                code = "ERR_SECRET_DETECTED" if "ERR_SECRET_DETECTED" in msg else (
-                    "ERR_EMERGENCY_STOP_ACTIVE" if "ERR_EMERGENCY_STOP_ACTIVE" in msg else "ERR_PERMISSION_DENIED"
+                code = (
+                    "ERR_SECRET_DETECTED"
+                    if "ERR_SECRET_DETECTED" in msg
+                    else "ERR_LOCK_SCREEN_ACTIVE"
+                    if "ERR_LOCK_SCREEN_ACTIVE" in msg
+                    else "ERR_EMERGENCY_STOP_ACTIVE"
+                    if "ERR_EMERGENCY_STOP_ACTIVE" in msg
+                    else "ERR_PERMISSION_DENIED"
                 )
                 return self._error_response(msg_id, code, msg)
             except ValueError as exc:
@@ -277,16 +382,39 @@ class SidecarRuntime:
         if method == "voice.start_mic":
             mode = str(payload.get("mode", "PUSH_TO_TALK"))
             device_label = str(payload.get("deviceLabel", "System Default Microphone"))
+            device_id = str(payload.get("deviceId", "default"))
+            is_bt = bool(payload.get("isBluetooth", False))
             try:
                 return self._ok_response(
                     msg_id,
-                    self._voice.start_mic(mode, device_label, self._emergency_stopped),
+                    self._voice.start_mic(
+                        mode,
+                        device_label,
+                        self._emergency_stopped,
+                        device_id=device_id,
+                        is_bluetooth=is_bt,
+                    ),
                 )
             except PermissionError as exc:
                 return self._error_response(msg_id, "ERR_EMERGENCY_STOP_ACTIVE", str(exc))
 
         if method == "voice.stop_mic":
             return self._ok_response(msg_id, self._voice.stop_mic())
+
+        if method == "voice.device_event":
+            try:
+                res = self._voice.handle_device_event(
+                    event_type=str(payload.get("eventType", "")),
+                    device_id=str(payload.get("deviceId", "default")),
+                    device_label=str(payload.get("deviceLabel", "System Default Microphone")),
+                    is_bluetooth=bool(payload.get("isBluetooth", False)),
+                    fallback_device_id=str(payload.get("fallbackDeviceId", "default")),
+                    fallback_device_label=str(payload.get("fallbackDeviceLabel", "System Default Microphone")),
+                    emergency_stopped=self._emergency_stopped,
+                )
+                return self._ok_response(msg_id, res)
+            except ValueError as exc:
+                return self._error_response(msg_id, "ERR_VALIDATION_FAILED", str(exc))
 
         if method == "voice.capabilities":
             return self._ok_response(
@@ -303,14 +431,53 @@ class SidecarRuntime:
             text = str(payload.get("text", ""))
             if not text.strip():
                 return self._error_response(msg_id, "ERR_VALIDATION_FAILED", "Text is required for detection.")
-            return self._ok_response(
-                msg_id,
-                self._voice.detect(
-                    text=text,
-                    wake_phrase=str(payload.get("wakePhrase", "jarvis")),
-                    default_lang=str(payload.get("defaultLanguage", "en-US")),
-                ),
-            )
+            try:
+                return self._ok_response(
+                    msg_id,
+                    self._voice.detect(
+                        text=text,
+                        wake_phrase=str(payload.get("wakePhrase", "jarvis")),
+                        default_lang=str(payload.get("defaultLanguage", "en-US")),
+                        audio_origin=str(payload.get("audioOrigin", "microphone")),
+                    ),
+                )
+            except PermissionError as exc:
+                return self._error_response(msg_id, "ERR_UNTRUSTED_AUDIO_ORIGIN", str(exc))
+
+        if method == "router.resolve":
+            try:
+                controls = payload.get("controls") if isinstance(payload.get("controls"), dict) else {}
+                if self._emergency_stopped:
+                    controls = {**controls, "globalEmergencyStop": True}
+                res = self._router.resolve_and_execute(
+                    modality=str(payload.get("modality", "text")),
+                    raw_input=str(payload.get("rawInput", "")),
+                    desktop=self._desktop,
+                    controls=controls,
+                    background_context=bool(payload.get("backgroundContext", False)),
+                    trigger_source=str(payload.get("triggerSource", "DIRECT")),
+                    audio_origin=str(payload.get("audioOrigin", "microphone")),
+                    confirmed=bool(payload.get("confirmed", False)),
+                    allowed_executables=payload.get("allowedExecutables")
+                    if isinstance(payload.get("allowedExecutables"), list)
+                    else None,
+                )
+                if res.get("intent") == "EMERGENCY_STOP":
+                    self._emergency_stopped = True
+                    self._background_gesture.stop(reason="EMERGENCY_STOP")
+                    self._voice.stop_mic()
+                    self._terminal.cancel_all()
+                return self._ok_response(msg_id, res)
+            except PermissionError as exc:
+                msg = str(exc)
+                code = (
+                    "ERR_LOCK_SCREEN_ACTIVE"
+                    if "ERR_LOCK_SCREEN_ACTIVE" in msg
+                    else "ERR_EMERGENCY_STOP_ACTIVE"
+                    if "ERR_EMERGENCY_STOP_ACTIVE" in msg
+                    else "ERR_PERMISSION_DENIED"
+                )
+                return self._error_response(msg_id, code, msg)
 
         if method == "brain.tools":
             ollama = probe_ollama() if bool(payload.get("checkOllama", False)) else {"available": False, "models": []}

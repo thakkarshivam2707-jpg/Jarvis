@@ -1,4 +1,4 @@
-"""Phase 3 unit tests for static/dynamic/custom gestures and 5-state FSM."""
+"""Phase 3 unit tests for static/dynamic/custom gestures and 7-state FSM."""
 
 import unittest
 
@@ -14,6 +14,7 @@ def make_pose(
     pinky_up: bool = False,
     thumb_out: bool = False,
     pinch: bool = False,
+    middle_pinch: bool = False,
     wrist_x: float = 0.5,
     wrist_y: float = 0.8,
 ) -> list[Landmark3D]:
@@ -32,6 +33,10 @@ def make_pose(
     if pinch:
         pts[8] = Landmark3D(wrist_x - 0.06, wrist_y - 0.40, 0.0)
         pts[4] = Landmark3D(wrist_x - 0.055, wrist_y - 0.39, 0.0)
+    elif middle_pinch:
+        pts[8] = Landmark3D(wrist_x - 0.06, wrist_y - 0.44, 0.0)
+        pts[12] = Landmark3D(wrist_x - 0.01, wrist_y - 0.32, 0.0)
+        pts[4] = Landmark3D(wrist_x - 0.015, wrist_y - 0.31, 0.0)
     elif thumb_out:
         pts[4] = Landmark3D(wrist_x - 0.20, wrist_y - 0.24, 0.0)
     else:
@@ -52,6 +57,9 @@ class GestureEngineTests(unittest.TestCase):
 
         pinch = make_pose(index_up=True, pinch=True)
         self.assertEqual(classify_static_gesture(pinch).gesture_key, "PINCH")
+
+        mid_pinch = make_pose(middle_pinch=True)
+        self.assertEqual(classify_static_gesture(mid_pinch).gesture_key, "MIDDLE_PINCH")
 
         fist = make_pose()
         self.assertEqual(classify_static_gesture(fist).gesture_key, "CLOSED_FIST")
@@ -82,31 +90,45 @@ class GestureEngineTests(unittest.TestCase):
         fsm = GestureStateMachine()
         point = make_pose(index_up=True)
 
-        # Frame 1 at t=0 -> DETECTED (debouncing)
+        # Frame 1 at t=0 -> DETECTED
         s1 = fsm.evaluate([point], timestamp_ms=0)
         self.assertEqual(s1["state"], "DETECTED")
         self.assertIsNone(s1["activeGesture"])
 
-        # Frame 2 at t=160ms (>= 140ms debounce) -> ACTIVATED
-        s2 = fsm.evaluate([point], timestamp_ms=160)
-        self.assertEqual(s2["state"], "ACTIVATED")
-        self.assertEqual(s2["activeGesture"], "INDEX_POINT")
-        self.assertEqual(s2["mappedAction"], "mouse_move")
-        self.assertIsNotNone(s2["cursor"])
+        # Frame 2 at t=80ms -> RECOGNIZING (multi-frame stabilization in progress)
+        s2 = fsm.evaluate([point], timestamp_ms=80)
+        self.assertEqual(s2["state"], "RECOGNIZING")
+        self.assertIsNone(s2["activeGesture"])
 
-        # Frame 3 continues -> EXECUTING
-        s3 = fsm.evaluate([point], timestamp_ms=200)
-        self.assertEqual(s3["state"], "EXECUTING")
+        # Frame 3 at t=170ms (>= 140ms debounce & 3 valid frames) -> ACTIVATED
+        s3 = fsm.evaluate([point], timestamp_ms=170)
+        self.assertEqual(s3["state"], "ACTIVATED")
+        self.assertEqual(s3["activeGesture"], "INDEX_POINT")
+        self.assertEqual(s3["mappedAction"], "mouse_move")
+        self.assertIsNotNone(s3["cursor"])
 
-        # Closed fist engages clutch after debounce
+        # Frame 4 continues -> EXECUTING
+        s4 = fsm.evaluate([point], timestamp_ms=210)
+        self.assertEqual(s4["state"], "EXECUTING")
+
+        # Closed fist engages clutch after stabilization
         fist = make_pose()
         fsm.evaluate([fist], timestamp_ms=240)
         fsm.evaluate([fist], timestamp_ms=600)
+        fsm.evaluate([fist], timestamp_ms=660)
         s_clutch = fsm.evaluate([fist], timestamp_ms=760)
         self.assertTrue(s_clutch["pausedByClutch"])
+        self.assertFalse(s_clutch["dragActive"])
+
+        # Open palm clears clutch (and never toggles back into pause when already unpaused)
+        palm = make_pose(True, True, True, True, thumb_out=True)
+        fsm.evaluate([palm], timestamp_ms=800)
+        fsm.evaluate([palm], timestamp_ms=880)
+        s_resume = fsm.evaluate([palm], timestamp_ms=980)
+        self.assertFalse(s_resume["pausedByClutch"])
 
         # Hand disappears -> RELEASED
-        s_rel = fsm.evaluate([], timestamp_ms=800)
+        s_rel = fsm.evaluate([], timestamp_ms=1020)
         self.assertEqual(s_rel["state"], "RELEASED")
 
     def test_double_pinch_and_two_hand_zoom_and_emergency_stop(self) -> None:

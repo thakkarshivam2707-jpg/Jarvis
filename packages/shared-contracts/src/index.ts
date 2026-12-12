@@ -158,13 +158,16 @@ export const SidecarHealthSchema = z.object({
   hmacKeyId: z.string().nullable().optional().default(null),
   hmacVerificationOk: z.boolean().optional().default(false),
   lastHmacError: z.string().nullable().optional().default(null),
+  hmacFailureStage: z.string().nullable().optional().default(null),
+  hmacMismatchDetail: z.string().nullable().optional().default(null),
+  lastHmacVerifiedAt: z.string().nullable().optional().default(null),
 });
 export type SidecarHealth = z.infer<typeof SidecarHealthSchema>;
 
 export const HandLandmarkSchema = z.object({
-  x: z.number(),
-  y: z.number(),
-  z: z.number(),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  z: z.number().finite(),
 });
 export type HandLandmark = z.infer<typeof HandLandmarkSchema>;
 
@@ -209,6 +212,7 @@ export const VisionCalibrationProfileSchema = z.object({
   globalDesktopControl: z.boolean().optional().default(true),
   stabilizationWindowFrames: z.number().int().min(1).max(12).optional().default(3),
   calibrationSampleCount: z.number().int().nonnegative().optional().default(0),
+  calibrationRejectedCount: z.number().int().nonnegative().optional().default(0),
   calibrationVariance: z.number().nonnegative().optional().default(0),
 });
 export type VisionCalibrationProfile = z.infer<typeof VisionCalibrationProfileSchema>;
@@ -228,6 +232,7 @@ export const DEFAULT_VISION_CALIBRATION: VisionCalibrationProfile = {
   globalDesktopControl: true,
   stabilizationWindowFrames: 3,
   calibrationSampleCount: 0,
+  calibrationRejectedCount: 0,
   calibrationVariance: 0,
 };
 
@@ -453,7 +458,7 @@ export type DesktopActionType = z.infer<typeof DesktopActionTypeSchema>;
 export const DesktopActionRequestSchema = z.object({
   action: DesktopActionTypeSchema,
   params: z.record(z.string(), z.unknown()).default({}),
-  source: z.enum(['ui', 'gesture']).default('ui'),
+  source: z.enum(['ui', 'gesture', 'voice']).default('ui'),
 });
 export type DesktopActionRequest = z.infer<typeof DesktopActionRequestSchema>;
 
@@ -1441,6 +1446,140 @@ export function redactSecrets(input: string): { sanitized: string; redactedCount
     sanitized,
     redactedCount,
     matchedTypes: Array.from(matchedTypes),
+  };
+}
+
+export const GlobalControlSettingsSchema = z.object({
+  globalVoiceControl: z.boolean().default(true),
+  globalGestureControl: z.boolean().default(true),
+  wakeWordDetection: z.boolean().default(true),
+  pushToTalk: z.boolean().default(true),
+  backgroundOperation: z.boolean().default(true),
+  activeMicrophone: z.string().trim().min(1).max(120).default('System Default'),
+  activeCamera: z.string().trim().max(120).nullable().default('default'),
+  globalEmergencyStop: z.boolean().default(false),
+});
+export type GlobalControlSettings = z.infer<typeof GlobalControlSettingsSchema>;
+
+export const DEFAULT_GLOBAL_CONTROL_SETTINGS: GlobalControlSettings = {
+  globalVoiceControl: true,
+  globalGestureControl: true,
+  wakeWordDetection: true,
+  pushToTalk: true,
+  backgroundOperation: true,
+  activeMicrophone: 'System Default',
+  activeCamera: 'default',
+  globalEmergencyStop: false,
+};
+
+export const AppCategorySchema = z.enum([
+  'browser',
+  'spreadsheet',
+  'editor',
+  'terminal',
+  'explorer',
+  'desktop',
+  'unknown',
+]);
+export type AppCategory = z.infer<typeof AppCategorySchema>;
+
+export const ActiveWindowContextSchema = z.object({
+  hwnd: z.string(),
+  title: z.string(),
+  processName: z.string(),
+  appCategory: AppCategorySchema,
+  monitorId: z.string(),
+  virtualDesktopId: z.string(),
+  isElevated: z.boolean(),
+  isLockScreen: z.boolean(),
+  uiaAvailable: z.boolean(),
+  supportedContextualActions: z.array(z.string()),
+  capturedAt: z.string(),
+});
+export type ActiveWindowContext = z.infer<typeof ActiveWindowContextSchema>;
+
+export const CommandModalitySchema = z.enum(['voice', 'gesture', 'text']);
+export type CommandModality = z.infer<typeof CommandModalitySchema>;
+
+export const AudioOriginSchema = z.enum([
+  'microphone',
+  'web_media',
+  'tts_loopback',
+  'system_audio',
+  'unknown',
+]);
+export type AudioOrigin = z.infer<typeof AudioOriginSchema>;
+
+export const VoiceDeviceEventSchema = z.object({
+  eventType: z.enum(['DISCONNECTED', 'RECONNECTED', 'SWITCHED', 'BLUETOOTH_READY', 'DEVICE_LOST']),
+  deviceId: z.string().max(160).default('default'),
+  deviceLabel: z.string().max(160).default('System Default Microphone'),
+  isBluetooth: z.boolean().default(false),
+  fallbackDeviceLabel: z.string().max(160).default('System Default Microphone'),
+});
+export type VoiceDeviceEvent = z.infer<typeof VoiceDeviceEventSchema>;
+
+export const UnifiedCommandRequestSchema = z.object({
+  modality: CommandModalitySchema,
+  rawInput: z.string().max(2000),
+  triggerSource: z
+    .enum(['DIRECT', 'WAKE_WORD', 'PUSH_TO_TALK', 'GESTURE', 'TEXT'])
+    .default('DIRECT'),
+  audioOrigin: AudioOriginSchema.default('microphone'),
+  action: DesktopActionTypeSchema.optional(),
+  params: z.record(z.string(), z.unknown()).default({}),
+  backgroundContext: z.boolean().default(false),
+  confirmed: z.boolean().default(false),
+});
+export type UnifiedCommandRequest = z.infer<typeof UnifiedCommandRequestSchema>;
+
+export interface UnifiedCommandResult {
+  accepted: boolean;
+  status: 'EXECUTED' | 'PENDING_APPROVAL' | 'BLOCKED';
+  modality: CommandModality;
+  intent: string;
+  action: DesktopActionType | 'system.emergency_stop' | 'ui.navigate' | null;
+  summary: string;
+  activeContext: ActiveWindowContext;
+  snapshot: DesktopSnapshot | null;
+  approval: ApprovalRequest | null;
+  requiresConfirmation: boolean;
+  errorCode?: string;
+  backgroundServicesRunning: boolean;
+}
+
+export interface BackgroundServiceSnapshot {
+  lifecyclePhase: 'FOREGROUND' | 'BACKGROUND_TRAY' | 'SHUTTING_DOWN' | 'STOPPED';
+  globalControls: GlobalControlSettings;
+  gestureService: {
+    running: boolean;
+    cameraActive: boolean;
+    deviceLabel: string | null;
+    calibrationPreserved: boolean;
+    framesProcessed: number;
+    pauseReason: string | null;
+  };
+  voiceService: {
+    running: boolean;
+    micActive: boolean;
+    mode: 'OFF' | 'WAKE_WORD' | 'PUSH_TO_TALK';
+    deviceLabel: string;
+    bluetoothDeviceActive: boolean;
+    recoveryStatus: 'IDLE' | 'READY' | 'DISCONNECTED' | 'RECOVERING' | 'FALLBACK_ACTIVE' | 'BLOCKED';
+    reconnectCount: number;
+    lastDisconnectReason: string | null;
+    lastRecoveredAt: string | null;
+    blockedMediaAudioCount: number;
+  };
+  router: {
+    totalRouted: number;
+    lastDecision: {
+      modality: CommandModality;
+      intent: string;
+      accepted: boolean;
+      reason: string;
+      timestamp: string;
+    } | null;
   };
 }
 

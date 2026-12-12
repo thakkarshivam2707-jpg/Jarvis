@@ -1,6 +1,8 @@
-import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
-import { TrackedHand, VisionCalibrationProfile } from '../../packages/shared-contracts/src/index';
-import { computeHandOrientation } from './handGeometry';
+import {
+  TrackedHand,
+  VisionCalibrationProfile,
+} from '../../packages/shared-contracts/src/index';
+import { computeHandOrientation, validateAndNormalizeLandmarks } from './handGeometry';
 
 export class LocalHandTracker {
   private landmarker: HandLandmarker | null = null;
@@ -23,6 +25,7 @@ export class LocalHandTracker {
       return;
     }
 
+    const { FilesetResolver, HandLandmarker } = await import('@mediapipe/tasks-vision');
     const vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
     try {
       this.landmarker = await HandLandmarker.createFromOptions(vision, {
@@ -65,24 +68,30 @@ export class LocalHandTracker {
       const rawPts = result.landmarks[i];
       if (!rawPts || rawPts.length !== 21) continue;
 
-      const landmarks = rawPts.map((pt) => ({
-        x: pt.x,
-        y: pt.y,
-        z: pt.z ?? 0,
-      }));
-      const category = result.handedness[i]?.[0];
-      const rawName = category?.categoryName;
-      const handedness: 'Left' | 'Right' | 'Unknown' =
-        rawName === 'Left' || rawName === 'Right' ? rawName : 'Unknown';
-      const confidence = Number((category?.score ?? 0).toFixed(3));
+      try {
+        const landmarks = validateAndNormalizeLandmarks(
+          rawPts.map((pt) => ({
+            x: pt.x,
+            y: pt.y,
+            z: pt.z ?? 0,
+          }))
+        );
+        const category = result.handedness[i]?.[0];
+        const rawName = category?.categoryName;
+        const handedness: 'Left' | 'Right' | 'Unknown' =
+          rawName === 'Left' || rawName === 'Right' ? rawName : 'Unknown';
+        const confidence = Number((category?.score ?? 0).toFixed(3));
 
-      hands.push({
-        handIndex: i,
-        handedness,
-        confidence,
-        landmarks,
-        orientation: computeHandOrientation(landmarks),
-      });
+        hands.push({
+          handIndex: i,
+          handedness,
+          confidence,
+          landmarks,
+          orientation: computeHandOrientation(landmarks),
+        });
+      } catch {
+        // Ignore single malformed frame without crashing RAF loop
+      }
     }
 
     return hands;
@@ -96,3 +105,5 @@ export class LocalHandTracker {
     }
   }
 }
+
+type HandLandmarker = import('@mediapipe/tasks-vision').HandLandmarker;

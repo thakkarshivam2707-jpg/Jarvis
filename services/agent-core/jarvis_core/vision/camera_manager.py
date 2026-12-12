@@ -51,6 +51,7 @@ class CalibrationProfile:
     global_desktop_control: bool = True
     stabilization_window_frames: int = 3
     calibration_sample_count: int = 0
+    calibration_rejected_count: int = 0
     calibration_variance: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,6 +70,7 @@ class CalibrationProfile:
             "globalDesktopControl": self.global_desktop_control,
             "stabilizationWindowFrames": self.stabilization_window_frames,
             "calibrationSampleCount": self.calibration_sample_count,
+            "calibrationRejectedCount": self.calibration_rejected_count,
             "calibrationVariance": self.calibration_variance,
         }
 
@@ -135,6 +137,48 @@ class CameraLifecycleManager:
         if stabilization_window_frames is not None:
             self.calibration.stabilization_window_frames = max(1, min(12, int(stabilization_window_frames)))
 
+    def restore_or_update_settings(
+        self,
+        mirrored: bool | None = None,
+        max_hands: int | None = None,
+        min_detection_confidence: float | None = None,
+        min_tracking_confidence: float | None = None,
+        roi_padding: float | None = None,
+        neutral_palm_span: float | None = None,
+        calibrated_at: str | None = None,
+        calibration_sample_count: int | None = None,
+        calibration_rejected_count: int | None = None,
+        calibration_variance: float | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Restore persisted calibration & configuration settings on startup without forcing recalibration."""
+        self._apply_common_settings(
+            mirrored=mirrored,
+            max_hands=max_hands,
+            min_detection_confidence=min_detection_confidence,
+            min_tracking_confidence=min_tracking_confidence,
+            roi_padding=roi_padding,
+            device_id=extra.get("device_id"),
+            device_label=extra.get("device_label"),
+            pointer_sensitivity=extra.get("pointer_sensitivity"),
+            target_monitor_id=extra.get("target_monitor_id"),
+            global_desktop_control=extra.get("global_desktop_control"),
+            stabilization_window_frames=extra.get("stabilization_window_frames"),
+        )
+        if neutral_palm_span is not None:
+            span = float(neutral_palm_span)
+            if math.isfinite(span) and 0.02 <= span <= 0.8:
+                self.calibration.neutral_palm_span = round(span, 4)
+        if calibrated_at is not None:
+            self.calibration.calibrated_at = str(calibrated_at) if calibrated_at else None
+        if calibration_sample_count is not None:
+            self.calibration.calibration_sample_count = max(0, int(calibration_sample_count))
+        if calibration_rejected_count is not None:
+            self.calibration.calibration_rejected_count = max(0, int(calibration_rejected_count))
+        if calibration_variance is not None:
+            self.calibration.calibration_variance = round(max(0.0, float(calibration_variance)), 6)
+        return self.calibration.to_dict()
+
     def calibrate_from_landmarks(
         self,
         raw_landmarks: list[dict[str, float]] | None,
@@ -145,6 +189,16 @@ class CameraLifecycleManager:
         roi_padding: float | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
+        if raw_landmarks is None:
+            return self.restore_or_update_settings(
+                mirrored=mirrored,
+                max_hands=max_hands,
+                min_detection_confidence=min_detection_confidence,
+                min_tracking_confidence=min_tracking_confidence,
+                roi_padding=roi_padding,
+                **extra,
+            )
+
         self._apply_common_settings(
             mirrored=mirrored,
             max_hands=max_hands,
@@ -159,13 +213,12 @@ class CameraLifecycleManager:
             stabilization_window_frames=extra.get("stabilization_window_frames"),
         )
 
-        if raw_landmarks is not None:
-            pts = _validate_landmark_list(raw_landmarks)
-            orientation = compute_hand_orientation(pts)
-            self.calibration.neutral_palm_span = round(max(0.02, min(0.8, orientation.palm_span)), 4)
-            self.calibration.calibration_sample_count = 1
-            self.calibration.calibration_variance = 0.0
-
+        pts = _validate_landmark_list(raw_landmarks)
+        orientation = compute_hand_orientation(pts)
+        self.calibration.neutral_palm_span = round(max(0.02, min(0.8, orientation.palm_span)), 4)
+        self.calibration.calibration_sample_count = 1
+        self.calibration.calibration_rejected_count = 0
+        self.calibration.calibration_variance = 0.0
         self.calibration.calibrated_at = datetime.now(timezone.utc).isoformat()
         return self.calibration.to_dict()
 
@@ -184,7 +237,7 @@ class CameraLifecycleManager:
         target_monitor_id: str | None = None,
         global_desktop_control: bool | None = None,
         stabilization_window_frames: int | None = None,
-        min_required_frames: int = 8,
+        min_required_frames: int = 30,
     ) -> dict[str, Any]:
         self._apply_common_settings(
             mirrored=mirrored,
@@ -203,57 +256,126 @@ class CameraLifecycleManager:
         if not isinstance(raw_frames, (list, tuple)) or len(raw_frames) < min_required_frames:
             captured = len(raw_frames) if isinstance(raw_frames, (list, tuple)) else 0
             raise ValueError(
-                f"ERR_VALIDATION_FAILED: Insufficient calibration frames ({captured}/{min_required_frames}). Hold a steady open palm in view."
+                f"ERR_VALIDATION_FAILED: Insufficient calibration frames ({captured}/{min_required_frames}). Hold a steady open palm facing the camera."
             )
 
         min_conf_gate = max(0.5, self.calibration.min_detection_confidence)
-        spans: list[float] = []
-        wrist_xs: list[float] = []
-        wrist_ys: list[float] = []
+        candidates: list[tuple[float, float, float]] = []
+        rejected_low_conf = 0
+        rejected_landmarks = 0
+        rejected_not_open = 0
+        rejected_distance = 0
+        first_landmark_err: str | None = None
 
         for idx, frame in enumerate(raw_frames):
             if confidences and idx < len(confidences):
-                conf = float(confidences[idx])
+                try:
+                    conf = float(confidences[idx])
+                except (TypeError, ValueError):
+                    rejected_low_conf += 1
+                    continue
                 if not math.isfinite(conf) or conf < min_conf_gate:
-                    raise ValueError(
-                        f"ERR_VALIDATION_FAILED: Poor hand tracking confidence ({conf:.2f} < {min_conf_gate:.2f}) at sample {idx + 1}. Improve lighting and hold your hand clearly open."
-                    )
-            pts = _validate_landmark_list(frame)
+                    rejected_low_conf += 1
+                    continue
+            try:
+                pts = _validate_landmark_list(frame)
+            except ValueError as exc:
+                rejected_landmarks += 1
+                if first_landmark_err is None:
+                    first_landmark_err = str(exc).replace("ERR_VALIDATION_FAILED: ", "")
+                continue
+
             orientation = compute_hand_orientation(pts)
             if orientation.palm_span < 0.04 or orientation.palm_span > 0.72:
-                raise ValueError(
-                    f"ERR_VALIDATION_FAILED: Invalid hand distance (palm span {orientation.palm_span:.3f}). Keep your palm 30-70 cm from the camera."
-                )
+                rejected_distance += 1
+                continue
+
             avg_open = (
                 orientation.finger_extension["index"]
                 + orientation.finger_extension["middle"]
                 + orientation.finger_extension["ring"]
             ) / 3.0
             if avg_open < 0.45:
-                raise ValueError(
-                    "ERR_VALIDATION_FAILED: Hand posture not neutral/open during calibration. Hold all fingers gently extended."
-                )
-            spans.append(orientation.palm_span)
-            wrist_xs.append(pts[0].x)
-            wrist_ys.append(pts[0].y)
+                rejected_not_open += 1
+                continue
 
-        median_span = statistics.median(spans)
-        span_spread = (max(spans) - min(spans)) / max(1e-4, median_span)
-        wrist_drift = math.hypot(max(wrist_xs) - min(wrist_xs), max(wrist_ys) - min(wrist_ys))
-        if span_spread > 0.28 or wrist_drift > 0.14:
+            candidates.append((orientation.palm_span, pts[0].x, pts[0].y))
+
+        valid_count = len(candidates)
+        if valid_count < min_required_frames:
+            if rejected_low_conf > 0 and rejected_low_conf >= max(
+                rejected_landmarks, rejected_not_open, rejected_distance
+            ):
+                raise ValueError(
+                    f"ERR_VALIDATION_FAILED: Poor hand tracking confidence ({rejected_low_conf} samples below {min_conf_gate:.2f}; {valid_count}/{min_required_frames} valid). Improve lighting and keep your palm steady."
+                )
+            if rejected_not_open > 0 and rejected_not_open >= max(rejected_landmarks, rejected_distance):
+                raise ValueError(
+                    f"ERR_VALIDATION_FAILED: Hand posture not neutral/open during calibration ({rejected_not_open} curled/fist frames; {valid_count}/{min_required_frames} valid). Hold all fingers gently extended."
+                )
+            if rejected_landmarks > 0 and rejected_landmarks >= rejected_distance:
+                raise ValueError(
+                    f"ERR_VALIDATION_FAILED: {first_landmark_err or 'Expected 21 valid landmarks per hand frame'} ({valid_count}/{min_required_frames} valid)."
+                )
+            if rejected_distance > 0:
+                raise ValueError(
+                    f"ERR_VALIDATION_FAILED: Invalid hand distance ({rejected_distance} out-of-range frames; {valid_count}/{min_required_frames} valid). Keep your palm 35-65 cm from the camera."
+                )
             raise ValueError(
-                f"ERR_VALIDATION_FAILED: Hand position unstable during capture (span drift {span_spread:.0%}, position drift {wrist_drift:.2f}). Hold hand still for ~1 second."
+                f"ERR_VALIDATION_FAILED: Insufficient valid calibration frames ({valid_count}/{min_required_frames}). Hold a steady open palm facing the camera."
             )
 
-        # Trimmed mean around median for robust baseline span
-        sorted_spans = sorted(spans)
-        trim = max(0, len(sorted_spans) // 6)
-        trimmed = sorted_spans[trim : len(sorted_spans) - trim] if len(sorted_spans) >= 6 else sorted_spans
-        baseline = sum(trimmed) / len(trimmed)
-        variance = statistics.pvariance(spans) if len(spans) > 1 else 0.0
+        # Reject individual unstable outlier frames relative to median hand center & median span
+        all_spans = [c[0] for c in candidates]
+        all_wx = [c[1] for c in candidates]
+        all_wy = [c[2] for c in candidates]
+        coarse_span_med = statistics.median(all_spans)
+        coarse_wx_med = statistics.median(all_wx)
+        coarse_wy_med = statistics.median(all_wy)
 
-        self.calibration.neutral_palm_span = round(max(0.02, min(0.8, baseline)), 4)
-        self.calibration.calibration_sample_count = len(spans)
+        steady_spans: list[float] = []
+        steady_wx: list[float] = []
+        steady_wy: list[float] = []
+        rejected_unstable = 0
+
+        for span, wx, wy in candidates:
+            rel_span_err = abs(span - coarse_span_med) / max(1e-4, coarse_span_med)
+            pos_drift = math.hypot(wx - coarse_wx_med, wy - coarse_wy_med)
+            if rel_span_err > 0.16 or pos_drift > 0.08:
+                rejected_unstable += 1
+                continue
+            steady_spans.append(span)
+            steady_wx.append(wx)
+            steady_wy.append(wy)
+
+        if len(steady_spans) < min_required_frames:
+            span_spread = (max(all_spans) - min(all_spans)) / max(1e-4, coarse_span_med)
+            wrist_drift = math.hypot(max(all_wx) - min(all_wx), max(all_wy) - min(all_wy))
+            raise ValueError(
+                f"ERR_VALIDATION_FAILED: Hand position unstable during capture ({len(steady_spans)}/{min_required_frames} steady frames; span drift {span_spread:.0%}, position drift {wrist_drift:.2f}). Hold hand still facing the camera."
+            )
+
+        span_spread = (max(steady_spans) - min(steady_spans)) / max(1e-4, coarse_span_med)
+        wrist_drift = math.hypot(max(steady_wx) - min(steady_wx), max(steady_wy) - min(steady_wy))
+        if span_spread > 0.28 or wrist_drift > 0.14:
+            raise ValueError(
+                f"ERR_VALIDATION_FAILED: Hand position unstable during capture (span drift {span_spread:.0%}, position drift {wrist_drift:.2f}). Hold hand still for ~1.5 seconds."
+            )
+
+        # Robust baseline neutral palm span = exact median of valid steady measurements
+        median_baseline = statistics.median(steady_spans)
+        variance = statistics.pvariance(steady_spans) if len(steady_spans) > 1 else 0.0
+        total_rejected = (
+            rejected_low_conf
+            + rejected_landmarks
+            + rejected_not_open
+            + rejected_distance
+            + rejected_unstable
+        )
+
+        self.calibration.neutral_palm_span = round(max(0.02, min(0.8, median_baseline)), 4)
+        self.calibration.calibration_sample_count = len(steady_spans)
+        self.calibration.calibration_rejected_count = total_rejected
         self.calibration.calibration_variance = round(variance, 6)
         self.calibration.calibrated_at = datetime.now(timezone.utc).isoformat()
         return self.calibration.to_dict()

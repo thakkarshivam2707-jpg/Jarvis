@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
+  type ActiveWindowContext,
+  ActiveWindowContextSchema,
   type AiChatMessage,
   type AiPlan,
   type AiPlanStep,
@@ -14,7 +16,9 @@ import {
   AllowedAppInputSchema,
   type ApprovalRequest,
   type AuditLogEntry,
+  type BackgroundServiceSnapshot,
   CameraLifecycleRequestSchema,
+  canonicalIpcJson,
   type DataClassification,
   type CompanionAudioRoute,
   CompanionAudioRouteInputSchema,
@@ -22,6 +26,7 @@ import {
   type CompanionSseEvent,
   DEFAULT_COMPANION_AUDIO_ROUTE,
   DEFAULT_GESTURE_CONFIG,
+  DEFAULT_GLOBAL_CONTROL_SETTINGS,
   DEFAULT_REMOTE_GATEWAY_CONFIG,
   DEFAULT_SETTINGS,
   DEFAULT_VISION_CALIBRATION,
@@ -34,10 +39,13 @@ import {
   type GestureProfile,
   type GestureProfileInput,
   GestureProfileInputSchema,
+  type GlobalControlSettings,
+  GlobalControlSettingsSchema,
   HandLandmarkSchema,
   type MemoryCategory,
   type MemoryItem,
   MemoryItemInputSchema,
+  normalizeIpcValue,
   type PageId,
   type PairedRemoteDevice,
   type PermissionDecision,
@@ -81,12 +89,15 @@ import {
   type TerminalShell,
   type ToolDefinition,
   type UiaElement,
+  UnifiedCommandRequestSchema,
+  type UnifiedCommandResult,
   type VisionCalibrationProfile,
   VisionCalibrationProfileSchema,
   type VoiceCapabilityMatrix,
   type VoiceConfig,
   VoiceConfigSchema,
   type VoiceDetectResult,
+  VoiceDeviceEventSchema,
   VoiceMicStartSchema,
   type VoiceTranscribeResponse,
   type VoiceTurnResponse,
@@ -95,6 +106,10 @@ import {
   type WorkflowRun,
   type WorkflowStep,
 } from '../packages/shared-contracts/src/index.ts';
+import {
+  buildBlockedUnifiedResult,
+  resolveCanonicalCommand,
+} from './commandRouter.ts';
 import {
   analyzeScreenWithGeminiCloud,
   generateVoiceReplyWithGemini,
@@ -129,6 +144,7 @@ interface PersistedHostState {
   remoteSessions: RemoteSessionRecord[];
   companionAudioRoute: CompanionAudioRoute;
   companionAlerts: CompanionPushAlert[];
+  globalControls: GlobalControlSettings;
 }
 
 interface PendingRpc {
@@ -138,18 +154,7 @@ interface PendingRpc {
 }
 
 function canonicalJson(obj: Record<string, unknown>): string {
-  const sortValue = (val: unknown): unknown => {
-    if (Array.isArray(val)) return val.map(sortValue);
-    if (val && typeof val === 'object') {
-      const sorted: Record<string, unknown> = {};
-      for (const k of Object.keys(val as Record<string, unknown>).sort()) {
-        sorted[k] = sortValue((val as Record<string, unknown>)[k]);
-      }
-      return sorted;
-    }
-    return val;
-  };
-  return JSON.stringify(sortValue(obj));
+  return canonicalIpcJson(obj);
 }
 
 export function computeAuditEntryHash(
@@ -237,14 +242,15 @@ function defaultPolicies(now: string): PermissionPolicy[] {
 
 function defaultGestureProfiles(now: string): GestureProfile[] {
   const base = [
-    { id: 'gest_open_palm', name: 'Open Palm (Toggle / Activate)', gestureKey: 'OPEN_PALM', gestureType: 'STATIC', actionId: 'toggle_gesture_control', confidenceThreshold: 0.72, debounceMs: 160, cooldownMs: 500, enabled: true, customVector: null },
-    { id: 'gest_index_point', name: 'Index Finger (Air Mouse)', gestureKey: 'INDEX_POINT', gestureType: 'STATIC', actionId: 'mouse_move', confidenceThreshold: 0.72, debounceMs: 90, cooldownMs: 0, enabled: true, customVector: null },
-    { id: 'gest_pinch', name: 'Pinch (Left Click / Drag)', gestureKey: 'PINCH', gestureType: 'STATIC', actionId: 'left_click', confidenceThreshold: 0.74, debounceMs: 110, cooldownMs: 280, enabled: true, customVector: null },
+    { id: 'gest_open_palm', name: 'Open Palm (Wake / Resume Control)', gestureKey: 'OPEN_PALM', gestureType: 'STATIC', actionId: 'toggle_gesture_control', confidenceThreshold: 0.68, debounceMs: 120, cooldownMs: 400, enabled: true, customVector: null },
+    { id: 'gest_index_point', name: 'Index Finger (Air Mouse)', gestureKey: 'INDEX_POINT', gestureType: 'STATIC', actionId: 'mouse_move', confidenceThreshold: 0.68, debounceMs: 60, cooldownMs: 0, enabled: true, customVector: null },
+    { id: 'gest_pinch', name: 'Thumb+Index Pinch (Click / Hold Drag)', gestureKey: 'PINCH', gestureType: 'STATIC', actionId: 'left_click', confidenceThreshold: 0.72, debounceMs: 100, cooldownMs: 280, enabled: true, customVector: null },
+    { id: 'gest_middle_pinch', name: 'Thumb+Middle Pinch (Right Click)', gestureKey: 'MIDDLE_PINCH', gestureType: 'STATIC', actionId: 'right_click', confidenceThreshold: 0.72, debounceMs: 110, cooldownMs: 360, enabled: true, customVector: null },
     { id: 'gest_double_pinch', name: 'Double Pinch (Double Click)', gestureKey: 'DOUBLE_PINCH', gestureType: 'DYNAMIC', actionId: 'double_click', confidenceThreshold: 0.80, debounceMs: 60, cooldownMs: 450, enabled: true, customVector: null },
-    { id: 'gest_two_finger', name: 'Two-Finger Move (Scroll)', gestureKey: 'TWO_FINGER_MOVE', gestureType: 'STATIC', actionId: 'scroll', confidenceThreshold: 0.72, debounceMs: 120, cooldownMs: 80, enabled: true, customVector: null },
-    { id: 'gest_swipe_left', name: 'Swipe Left / Right (Switch)', gestureKey: 'SWIPE_LEFT', gestureType: 'DYNAMIC', actionId: 'window_switch', confidenceThreshold: 0.70, debounceMs: 40, cooldownMs: 500, enabled: true, customVector: null },
-    { id: 'gest_swipe_right', name: 'Swipe Right (Tab Nav)', gestureKey: 'SWIPE_RIGHT', gestureType: 'DYNAMIC', actionId: 'tab_nav', confidenceThreshold: 0.70, debounceMs: 40, cooldownMs: 500, enabled: true, customVector: null },
-    { id: 'gest_closed_fist', name: 'Closed Fist (Safety Pause)', gestureKey: 'CLOSED_FIST', gestureType: 'STATIC', actionId: 'pause_gesture_control', confidenceThreshold: 0.75, debounceMs: 150, cooldownMs: 500, enabled: true, customVector: null },
+    { id: 'gest_two_finger', name: 'Two-Finger Move (Scroll)', gestureKey: 'TWO_FINGER_MOVE', gestureType: 'STATIC', actionId: 'scroll', confidenceThreshold: 0.70, debounceMs: 100, cooldownMs: 80, enabled: true, customVector: null },
+    { id: 'gest_swipe_left', name: 'Swipe Left (Switch Window)', gestureKey: 'SWIPE_LEFT', gestureType: 'DYNAMIC', actionId: 'window_switch', confidenceThreshold: 0.72, debounceMs: 40, cooldownMs: 500, enabled: true, customVector: null },
+    { id: 'gest_swipe_right', name: 'Swipe Right (Tab Nav)', gestureKey: 'SWIPE_RIGHT', gestureType: 'DYNAMIC', actionId: 'tab_nav', confidenceThreshold: 0.72, debounceMs: 40, cooldownMs: 500, enabled: true, customVector: null },
+    { id: 'gest_closed_fist', name: 'Closed Fist (Safety Pause)', gestureKey: 'CLOSED_FIST', gestureType: 'STATIC', actionId: 'pause_gesture_control', confidenceThreshold: 0.75, debounceMs: 140, cooldownMs: 500, enabled: true, customVector: null },
     { id: 'gest_two_hand_zoom', name: 'Two-Hand Spread/Pinch (Zoom)', gestureKey: 'TWO_HAND_ZOOM', gestureType: 'DYNAMIC', actionId: 'zoom_resize', confidenceThreshold: 0.72, debounceMs: 60, cooldownMs: 250, enabled: true, customVector: null },
   ] as const;
 
@@ -336,7 +342,10 @@ function defaultWorkflows(now: string): WorkflowDefinition[] {
 export class JarvisHostEngine {
   private readonly dataDir: string;
   private readonly dataFilePath: string;
-  private readonly ipcSecret: Buffer;
+  private readonly keyringFilePath: string;
+  private ipcKeyId: string;
+  private ipcSecret: Buffer;
+  private sidecarWriteQueue: Promise<unknown> = Promise.resolve();
   private state: PersistedHostState;
   private sidecarProc: ChildProcessWithoutNullStreams | null = null;
   private sidecarSeq = 0;
@@ -349,6 +358,12 @@ export class JarvisHostEngine {
     lastHandshakeAt: null,
     emergencyStopped: false,
     pythonVersion: null,
+    hmacKeyId: null,
+    hmacVerificationOk: false,
+    lastHmacError: null,
+    hmacFailureStage: null,
+    hmacMismatchDetail: null,
+    lastHmacVerifiedAt: null,
   };
   private emergencyStopActive = false;
   private emergencyStopReason: string | null = null;
@@ -387,6 +402,24 @@ export class JarvisHostEngine {
     fallbackUrl: string;
     createdAtMs: number;
   } | null = null;
+  private lifecyclePhase: 'FOREGROUND' | 'BACKGROUND_TRAY' | 'SHUTTING_DOWN' | 'STOPPED' = 'FOREGROUND';
+  private voiceRecoveryState: {
+    recoveryStatus: 'IDLE' | 'READY' | 'DISCONNECTED' | 'RECOVERING' | 'FALLBACK_ACTIVE' | 'BLOCKED';
+    bluetoothDeviceActive: boolean;
+    reconnectCount: number;
+    lastDisconnectReason: string | null;
+    lastRecoveredAt: string | null;
+    blockedMediaAudioCount: number;
+  } = {
+    recoveryStatus: 'IDLE',
+    bluetoothDeviceActive: false,
+    reconnectCount: 0,
+    lastDisconnectReason: null,
+    lastRecoveredAt: null,
+    blockedMediaAudioCount: 0,
+  };
+  private totalRoutedCommands = 0;
+  private lastRouteDecision: BackgroundServiceSnapshot['router']['lastDecision'] = null;
 
   constructor(dataDir = path.resolve(process.cwd(), '.jarvis-data')) {
     let resolvedDir = dataDir;
@@ -399,7 +432,11 @@ export class JarvisHostEngine {
     }
     this.dataDir = path.resolve(resolvedDir);
     this.dataFilePath = path.join(this.dataDir, 'host-state.json');
-    this.ipcSecret = crypto.randomBytes(32);
+    this.keyringFilePath = path.join(this.dataDir, 'ipc-keyring.json');
+    const loadedKey = this.loadOrInitIpcKey();
+    this.ipcKeyId = loadedKey.keyId;
+    this.ipcSecret = loadedKey.secret;
+    this.sidecarHealth.hmacKeyId = this.ipcKeyId;
     this.remoteHostPublicKeyPem = this.remoteHostKeyPair.publicKey
       .export({ type: 'spki', format: 'pem' })
       .toString();
@@ -410,6 +447,91 @@ export class JarvisHostEngine {
       .slice(0, 24);
     this.state = this.loadOrInitState();
     this.lastRemoteAuditChecks = this.computeLocalRemotePosture();
+  }
+
+  private loadOrInitIpcKey(): { keyId: string; secret: Buffer } {
+    if (fs.existsSync(this.keyringFilePath)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(this.keyringFilePath, 'utf8')) as {
+          keyId?: string;
+          secretHex?: string;
+        };
+        if (
+          typeof raw.keyId === 'string' &&
+          typeof raw.secretHex === 'string' &&
+          /^[0-9a-f]{64}$/i.test(raw.secretHex)
+        ) {
+          return { keyId: raw.keyId, secret: Buffer.from(raw.secretHex, 'hex') };
+        }
+      } catch {
+        // Re-generate below if unreadable
+      }
+    }
+    const keyId = `ipc_k_${crypto.randomBytes(4).toString('hex')}`;
+    const secret = crypto.randomBytes(32);
+    this.persistIpcKey(keyId, secret, null);
+    return { keyId, secret };
+  }
+
+  private persistIpcKey(keyId: string, secret: Buffer, previousKeyId: string | null): void {
+    const tmp = `${this.keyringFilePath}.tmp`;
+    const body = JSON.stringify(
+      {
+        keyId,
+        secretHex: secret.toString('hex'),
+        previousKeyId,
+        updatedAt: new Date().toISOString(),
+      },
+      null,
+      2
+    );
+    fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, this.keyringFilePath);
+    try {
+      fs.chmodSync(this.keyringFilePath, 0o600);
+    } catch {
+      // Ignore chmod limits on Windows filesystems
+    }
+  }
+
+  public async rotateIpcKey(): Promise<{ keyId: string; rotatedAt: string; authenticated: boolean }> {
+    const prevKeyId = this.ipcKeyId;
+    const nextKeyId = `ipc_k_${crypto.randomBytes(4).toString('hex')}`;
+    const nextSecret = crypto.randomBytes(32);
+    const rotatedAt = new Date().toISOString();
+    this.persistIpcKey(nextKeyId, nextSecret, prevKeyId);
+    this.ipcKeyId = nextKeyId;
+    this.ipcSecret = nextSecret;
+    this.sidecarSeq = 0;
+    this.sidecarHealth = {
+      ...this.sidecarHealth,
+      hmacKeyId: nextKeyId,
+      hmacVerificationOk: false,
+      lastHmacError: null,
+      hmacFailureStage: null,
+      hmacMismatchDetail: null,
+    };
+
+    if (this.sidecarProc) {
+      this.stopSidecar();
+      await this.startSidecar();
+    }
+
+    this.appendAudit(
+      'user:ui',
+      'ipc',
+      'ipc.key_rotated',
+      nextKeyId,
+      'SECRET',
+      'SUCCESS',
+      { previousKeyId: prevKeyId, rotatedAt }
+    );
+
+    return {
+      keyId: this.ipcKeyId,
+      rotatedAt,
+      authenticated: this.sidecarHealth.authenticated,
+    };
   }
 
   private loadOrInitState(): PersistedHostState {
@@ -428,7 +550,12 @@ export class JarvisHostEngine {
           gestureConfig: parsed.gestureConfig
             ? GestureEngineConfigSchema.parse(parsed.gestureConfig)
             : DEFAULT_GESTURE_CONFIG,
-          gestureProfiles: parsed.gestureProfiles ?? defaultGestureProfiles(now),
+          gestureProfiles: (() => {
+            const loaded = parsed.gestureProfiles ?? [];
+            const defaults = defaultGestureProfiles(now);
+            const seen = new Set(loaded.map((g) => g.gestureKey));
+            return [...loaded, ...defaults.filter((d) => !seen.has(d.gestureKey))];
+          })(),
           allowedApps: (() => {
             const loaded = parsed.allowedApps ?? [];
             const defaults = defaultAllowedApps(now);
@@ -453,6 +580,9 @@ export class JarvisHostEngine {
           remoteSessions: parsed.remoteSessions ?? [],
           companionAudioRoute: parsed.companionAudioRoute ?? DEFAULT_COMPANION_AUDIO_ROUTE,
           companionAlerts: parsed.companionAlerts ?? [],
+          globalControls: parsed.globalControls
+            ? GlobalControlSettingsSchema.parse(parsed.globalControls)
+            : { ...DEFAULT_GLOBAL_CONTROL_SETTINGS },
         };
       } catch {
         // Fall through to clean initialization if state file is corrupted
@@ -480,6 +610,7 @@ export class JarvisHostEngine {
       remoteSessions: [],
       companionAudioRoute: DEFAULT_COMPANION_AUDIO_ROUTE,
       companionAlerts: [],
+      globalControls: { ...DEFAULT_GLOBAL_CONTROL_SETTINGS },
     };
     this.state = initial;
     this.appendAudit(
@@ -626,18 +757,48 @@ export class JarvisHostEngine {
           tag.length !== expected.length ||
           !crypto.timingSafeEqual(Buffer.from(tag, 'utf8'), Buffer.from(expected, 'utf8'))
         ) {
+          const detail = `Response HMAC mismatch on id=${msg.id} (keyId=${this.ipcKeyId}, tagLen=${
+            typeof tag === 'string' ? tag.length : 0
+          }, expectedLen=${expected.length})`;
+          this.sidecarHealth = {
+            ...this.sidecarHealth,
+            hmacVerificationOk: false,
+            lastHmacError: detail,
+            hmacFailureStage: 'RESPONSE_VERIFY',
+            hmacMismatchDetail: detail,
+          };
           clearTimeout(pending.timer);
           this.pendingRpcs.delete(msg.id);
-          pending.reject(new Error('ERR_AUTH_INVALID: Sidecar response HMAC mismatch'));
+          pending.reject(new Error(`ERR_AUTH_INVALID: [RESPONSE_VERIFY] ${detail}`));
           return;
         }
 
         clearTimeout(pending.timer);
         this.pendingRpcs.delete(msg.id);
+        this.sidecarHealth = {
+          ...this.sidecarHealth,
+          hmacVerificationOk: true,
+          lastHmacError: null,
+          hmacFailureStage: null,
+          hmacMismatchDetail: null,
+          lastHmacVerifiedAt: new Date().toISOString(),
+        };
         if (msg.ok && msg.result) {
           pending.resolve(msg.result);
         } else {
-          pending.reject(new Error(msg.error?.message ?? 'Sidecar RPC error'));
+          const errMsg = msg.error?.message ?? 'Sidecar RPC error';
+          if (msg.error?.code === 'ERR_AUTH_INVALID') {
+            const stageMatch = /^\[([A-Z0-9_]+)\]\s*(.*)$/.exec(errMsg);
+            const stage = stageMatch?.[1] ?? 'REQUEST_VERIFY';
+            this.sidecarHealth = {
+              ...this.sidecarHealth,
+              hmacVerificationOk: false,
+              lastHmacError: `${errMsg} (keyId=${this.ipcKeyId})`,
+              hmacFailureStage: stage,
+              hmacMismatchDetail: `${stageMatch?.[2] ?? errMsg} (keyId=${this.ipcKeyId})`,
+            };
+          }
+          pending.reject(new Error(errMsg));
         }
       } catch {
         // Ignore non-JSON lines on stdout
@@ -647,14 +808,15 @@ export class JarvisHostEngine {
     proc.on('exit', () => {
       if (this.sidecarProc === proc) {
         this.sidecarProc = null;
+        this.sidecarHealth = {
+          ...this.sidecarHealth,
+          status: 'UNREACHABLE',
+          pid: null,
+          authenticated: false,
+          hmacVerificationOk: false,
+        };
+        this.rejectPendingRpcs('ERR_SIDECAR_UNAVAILABLE: Sidecar exited.');
       }
-      this.sidecarHealth = {
-        ...this.sidecarHealth,
-        status: 'UNREACHABLE',
-        pid: null,
-        authenticated: false,
-      };
-      this.rejectPendingRpcs('ERR_SIDECAR_UNAVAILABLE: Sidecar exited.');
     });
 
     try {
@@ -666,18 +828,53 @@ export class JarvisHostEngine {
         .digest('hex');
 
       if (hs.hmacResponse !== expectedResp) {
-        throw new Error('Sidecar handshake challenge response failed');
+        this.sidecarHealth = {
+          ...this.sidecarHealth,
+          hmacVerificationOk: false,
+          hmacFailureStage: 'HANDSHAKE_CHALLENGE',
+          hmacMismatchDetail: `Sidecar handshake challenge response mismatch (keyId=${this.ipcKeyId})`,
+          lastHmacError: 'Sidecar handshake challenge response failed',
+        };
+        throw new Error('ERR_AUTH_INVALID: [HANDSHAKE_CHALLENGE] Sidecar handshake challenge response failed');
       }
 
+      const nowIso = new Date().toISOString();
       this.sidecarHealth = {
         status: this.emergencyStopActive ? 'STOPPED' : 'READY',
         pid: typeof hs.pid === 'number' ? hs.pid : proc.pid ?? null,
         authenticated: true,
         protocolVersion: '1.0',
-        lastHandshakeAt: new Date().toISOString(),
+        lastHandshakeAt: nowIso,
         emergencyStopped: this.emergencyStopActive,
         pythonVersion: typeof hs.pythonVersion === 'string' ? hs.pythonVersion : null,
+        hmacKeyId: this.ipcKeyId,
+        hmacVerificationOk: true,
+        lastHmacError: null,
+        hmacFailureStage: null,
+        hmacMismatchDetail: null,
+        lastHmacVerifiedAt: nowIso,
       };
+
+      // Automatically load & sync persisted calibration & gesture settings on startup
+      await this.callSidecar('gesture.configure', this.state.gestureConfig as unknown as Record<string, unknown>).catch(() => undefined);
+      await this.callSidecar('vision.calibrate', {
+        mirrored: this.state.visionCalibration.mirrored,
+        maxHands: this.state.visionCalibration.maxHands,
+        minDetectionConfidence: this.state.visionCalibration.minDetectionConfidence,
+        minTrackingConfidence: this.state.visionCalibration.minTrackingConfidence,
+        roiPadding: this.state.visionCalibration.roiPadding,
+        neutralPalmSpan: this.state.visionCalibration.neutralPalmSpan,
+        calibratedAt: this.state.visionCalibration.calibratedAt,
+        calibrationSampleCount: this.state.visionCalibration.calibrationSampleCount,
+        calibrationRejectedCount: this.state.visionCalibration.calibrationRejectedCount,
+        calibrationVariance: this.state.visionCalibration.calibrationVariance,
+        deviceId: this.state.visionCalibration.deviceId,
+        deviceLabel: this.state.visionCalibration.deviceLabel,
+        pointerSensitivity: this.state.visionCalibration.pointerSensitivity,
+        targetMonitorId: this.state.visionCalibration.targetMonitorId,
+        globalDesktopControl: this.state.visionCalibration.globalDesktopControl,
+        stabilizationWindowFrames: this.state.visionCalibration.stabilizationWindowFrames,
+      }).catch(() => undefined);
 
       this.appendAudit(
         'host',
@@ -686,7 +883,7 @@ export class JarvisHostEngine {
         `pid:${this.sidecarHealth.pid}`,
         'PERSONAL',
         'SUCCESS',
-        { authenticated: true, pythonVersion: this.sidecarHealth.pythonVersion }
+        { authenticated: true, hmacKeyId: this.ipcKeyId, pythonVersion: this.sidecarHealth.pythonVersion }
       );
       return 'READY';
     } catch (err) {
@@ -755,34 +952,44 @@ export class JarvisHostEngine {
 
   public stopSidecar(): void {
     if (this.sidecarProc) {
-      this.sidecarProc.kill('SIGTERM');
+      const oldProc = this.sidecarProc;
       this.sidecarProc = null;
+      oldProc.kill('SIGTERM');
     }
+    this.sidecarSeq = 0;
+    this.sidecarWriteQueue = Promise.resolve();
+    this.rejectPendingRpcs('ERR_SIDECAR_UNAVAILABLE: Sidecar stopped.');
   }
 
-  public async callSidecar(
+  public callSidecar(
     method: string,
     payload: Record<string, unknown>
   ): Promise<Record<string, unknown>> {
-    if (!this.sidecarProc || !this.sidecarProc.stdin.writable) {
-      throw new Error('ERR_SIDECAR_UNAVAILABLE');
-    }
-    const id = crypto.randomUUID();
-    this.sidecarSeq += 1;
-    const seq = this.sidecarSeq;
-    const canonical = canonicalJson({ id, seq, method, payload });
-    const tag = crypto.createHmac('sha256', this.ipcSecret).update(canonical).digest('hex');
+    const run = (): Promise<Record<string, unknown>> => {
+      if (!this.sidecarProc || !this.sidecarProc.stdin.writable) {
+        return Promise.reject(new Error('ERR_SIDECAR_UNAVAILABLE'));
+      }
+      const id = crypto.randomUUID();
+      this.sidecarSeq += 1;
+      const seq = this.sidecarSeq;
+      const normalizedPayload = normalizeIpcValue(payload) as Record<string, unknown>;
+      const canonical = canonicalJson({ id, seq, method, payload: normalizedPayload });
+      const tag = crypto.createHmac('sha256', this.ipcSecret).update(canonical).digest('hex');
+      const frame = JSON.stringify({ id, seq, method, payload: normalizedPayload, hmac: tag });
 
-    const frame = JSON.stringify({ id, seq, method, payload, hmac: tag });
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingRpcs.delete(id);
+          reject(new Error(`Sidecar RPC timeout for ${method}`));
+        }, 4000);
+        this.pendingRpcs.set(id, { resolve, reject, timer });
+        this.sidecarProc?.stdin.write(`${frame}\n`);
+      });
+    };
 
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingRpcs.delete(id);
-        reject(new Error(`Sidecar RPC timeout for ${method}`));
-      }, 4000);
-      this.pendingRpcs.set(id, { resolve, reject, timer });
-      this.sidecarProc?.stdin.write(`${frame}\n`);
-    });
+    const next = this.sidecarWriteQueue.then(run, run);
+    this.sidecarWriteQueue = next.catch(() => undefined);
+    return next;
   }
 
   public async refreshSidecarHealth(): Promise<SidecarHealth> {
@@ -816,6 +1023,10 @@ export class JarvisHostEngine {
   ): Promise<SystemStatus> {
     this.emergencyStopActive = true;
     this.emergencyStopReason = reason;
+    this.state.globalControls = {
+      ...this.state.globalControls,
+      globalEmergencyStop: true,
+    };
     this.cameraActive = false;
     this.cameraDeviceLabel = null;
     this.micActive = false;
@@ -919,6 +1130,10 @@ export class JarvisHostEngine {
   public async resetEmergencyStop(): Promise<SystemStatus> {
     this.emergencyStopActive = false;
     this.emergencyStopReason = null;
+    this.state.globalControls = {
+      ...this.state.globalControls,
+      globalEmergencyStop: false,
+    };
     if (this.sidecarProc) {
       try {
         await this.callSidecar('core.reset_emergency_stop', {});
@@ -1078,11 +1293,71 @@ export class JarvisHostEngine {
     const raw = input as {
       calibration?: unknown;
       landmarks?: unknown;
+      frames?: unknown;
+      confidences?: unknown;
     };
     const nextProfile = VisionCalibrationProfileSchema.parse(raw.calibration ?? input);
-    let calibrated = { ...nextProfile, calibratedAt: new Date().toISOString() };
+    const hadSampleCapture =
+      (Array.isArray(raw.frames) && raw.frames.length > 0) ||
+      (Array.isArray(raw.landmarks) && raw.landmarks.length === 21);
 
-    if (Array.isArray(raw.landmarks) && raw.landmarks.length === 21) {
+    let calibrated: VisionCalibrationProfile = {
+      ...nextProfile,
+      calibratedAt: hadSampleCapture
+        ? new Date().toISOString()
+        : nextProfile.calibratedAt ?? this.state.visionCalibration.calibratedAt,
+    };
+
+    if (Array.isArray(raw.frames)) {
+      if (raw.frames.length < 30) {
+        throw new Error(
+          `ERR_VALIDATION_FAILED: Insufficient calibration frames (${raw.frames.length}/30). Hold an open neutral palm steady facing the camera.`
+        );
+      }
+      const validatedFrames = raw.frames.map((frame, fIdx) => {
+        if (!Array.isArray(frame) || frame.length !== 21) {
+          throw new Error(
+            `ERR_VALIDATION_FAILED: Invalid landmark count at calibration sample ${fIdx + 1}. Keep your entire 21-landmark hand visible.`
+          );
+        }
+        return frame.map((pt) => HandLandmarkSchema.parse(pt));
+      });
+      const validatedConfidences = Array.isArray(raw.confidences)
+        ? raw.confidences.map((c) => Number(c))
+        : undefined;
+
+      if (this.sidecarProc) {
+        const res = await this.callSidecar('vision.calibrate', {
+          frames: validatedFrames,
+          confidences: validatedConfidences,
+          mirrored: calibrated.mirrored,
+          maxHands: calibrated.maxHands,
+          minDetectionConfidence: calibrated.minDetectionConfidence,
+          minTrackingConfidence: calibrated.minTrackingConfidence,
+          roiPadding: calibrated.roiPadding,
+          deviceId: calibrated.deviceId,
+          deviceLabel: calibrated.deviceLabel,
+          pointerSensitivity: calibrated.pointerSensitivity,
+          targetMonitorId: calibrated.targetMonitorId,
+          globalDesktopControl: calibrated.globalDesktopControl,
+          stabilizationWindowFrames: calibrated.stabilizationWindowFrames,
+        });
+        calibrated = VisionCalibrationProfileSchema.parse(res);
+      } else {
+        const sortedSpans = validatedFrames
+          .map((pts) => Math.hypot(pts[9]!.x - pts[0]!.x, pts[9]!.y - pts[0]!.y))
+          .sort((a, b) => a - b);
+        const mid = Math.floor(sortedSpans.length / 2);
+        const medianSpan =
+          sortedSpans.length % 2 === 1
+            ? sortedSpans[mid]!
+            : (sortedSpans[mid - 1]! + sortedSpans[mid]!) / 2;
+        calibrated.neutralPalmSpan = Number(Math.max(0.02, Math.min(0.8, medianSpan)).toFixed(4));
+        calibrated.calibrationSampleCount = validatedFrames.length;
+        calibrated.calibrationRejectedCount = 0;
+        calibrated.calibratedAt = new Date().toISOString();
+      }
+    } else if (Array.isArray(raw.landmarks) && raw.landmarks.length === 21) {
       const validatedLandmarks = raw.landmarks.map((pt) => HandLandmarkSchema.parse(pt));
       if (this.sidecarProc) {
         const res = await this.callSidecar('vision.calibrate', {
@@ -1092,11 +1367,35 @@ export class JarvisHostEngine {
           minDetectionConfidence: calibrated.minDetectionConfidence,
           minTrackingConfidence: calibrated.minTrackingConfidence,
           roiPadding: calibrated.roiPadding,
+          deviceId: calibrated.deviceId,
+          deviceLabel: calibrated.deviceLabel,
+          pointerSensitivity: calibrated.pointerSensitivity,
+          targetMonitorId: calibrated.targetMonitorId,
+          globalDesktopControl: calibrated.globalDesktopControl,
+          stabilizationWindowFrames: calibrated.stabilizationWindowFrames,
         });
-        if (typeof res.neutralPalmSpan === 'number') {
-          calibrated.neutralPalmSpan = res.neutralPalmSpan;
-        }
+        calibrated = VisionCalibrationProfileSchema.parse(res);
       }
+    } else if (this.sidecarProc) {
+      const res = await this.callSidecar('vision.calibrate', {
+        mirrored: calibrated.mirrored,
+        maxHands: calibrated.maxHands,
+        minDetectionConfidence: calibrated.minDetectionConfidence,
+        minTrackingConfidence: calibrated.minTrackingConfidence,
+        roiPadding: calibrated.roiPadding,
+        neutralPalmSpan: calibrated.neutralPalmSpan,
+        calibratedAt: calibrated.calibratedAt,
+        calibrationSampleCount: calibrated.calibrationSampleCount,
+        calibrationRejectedCount: calibrated.calibrationRejectedCount,
+        calibrationVariance: calibrated.calibrationVariance,
+        deviceId: calibrated.deviceId,
+        deviceLabel: calibrated.deviceLabel,
+        pointerSensitivity: calibrated.pointerSensitivity,
+        targetMonitorId: calibrated.targetMonitorId,
+        globalDesktopControl: calibrated.globalDesktopControl,
+        stabilizationWindowFrames: calibrated.stabilizationWindowFrames,
+      });
+      calibrated = VisionCalibrationProfileSchema.parse(res);
     }
 
     this.state.visionCalibration = calibrated;
@@ -1105,13 +1404,17 @@ export class JarvisHostEngine {
       'user:ui',
       'vision',
       'vision.calibrate',
-      'calibration-profile',
+      calibrated.deviceLabel || 'calibration-profile',
       'PERSONAL',
       'SUCCESS',
       {
+        deviceId: calibrated.deviceId,
         maxHands: calibrated.maxHands,
         minDetectionConfidence: calibrated.minDetectionConfidence,
         neutralPalmSpan: calibrated.neutralPalmSpan,
+        sampleCount: calibrated.calibrationSampleCount,
+        rejectedCount: calibrated.calibrationRejectedCount,
+        globalDesktopControl: calibrated.globalDesktopControl,
       }
     );
     return this.state.visionCalibration;
@@ -1212,7 +1515,8 @@ export class JarvisHostEngine {
 
   public async evaluateGestureFrame(
     hands: Array<Array<{ x: number; y: number; z: number }>>,
-    timestampMs: number
+    timestampMs: number,
+    trackingConfidence?: number
   ): Promise<Record<string, unknown>> {
     const customTemplates = this.state.gestureProfiles.filter(
       (p) => p.gestureType === 'CUSTOM' && p.enabled && p.customVector
@@ -1226,6 +1530,7 @@ export class JarvisHostEngine {
     return this.callSidecar('gesture.evaluate', {
       hands,
       timestampMs,
+      trackingConfidence: trackingConfidence ?? (hands.length > 0 ? 1.0 : 0.0),
       customTemplates,
       actionOverrides,
     });
@@ -1583,19 +1888,21 @@ export class JarvisHostEngine {
       allowedExecutables,
     })) as unknown as DesktopSnapshot;
 
-    this.appendAudit(
-      `user:${req.source}`,
-      'desktop',
-      req.action,
-      target,
-      meta.dataClass,
-      'SUCCESS',
-      {
-        source: req.source,
-        driverMode: snapshot.driverMode,
-        lastActionResult: snapshot.lastActionResult,
-      }
-    );
+    if (req.action !== 'mouse.move') {
+      this.appendAudit(
+        `user:${req.source}`,
+        'desktop',
+        req.action,
+        target,
+        meta.dataClass,
+        'SUCCESS',
+        {
+          source: req.source,
+          driverMode: snapshot.driverMode,
+          lastActionResult: snapshot.lastActionResult,
+        }
+      );
+    }
 
     return { status: 'EXECUTED', approval: null, snapshot };
   }
@@ -1937,14 +2244,74 @@ export class JarvisHostEngine {
     text: string;
     mode?: 'WAKE_WORD' | 'PUSH_TO_TALK';
     speakAudio?: boolean;
+    audioOrigin?: 'microphone' | 'web_media' | 'tts_loopback' | 'system_audio' | 'companion';
+    backgroundContext?: boolean;
   }): Promise<VoiceTurnResponse> {
-    if (this.emergencyStopActive) {
-      throw new Error('ERR_EMERGENCY_STOP_ACTIVE: Voice commands are paused while Emergency Stop is active.');
+    const audioOrigin = input.audioOrigin ?? 'microphone';
+    if (audioOrigin === 'web_media' || audioOrigin === 'tts_loopback' || audioOrigin === 'system_audio') {
+      this.voiceRecoveryState.blockedMediaAudioCount += 1;
+      this.appendAudit(
+        'voice:guard',
+        'voice',
+        'voice.audio_origin_blocked',
+        audioOrigin,
+        'PERSONAL',
+        'DENIED',
+        { audioOrigin, reason: 'ERR_UNTRUSTED_AUDIO_ORIGIN' }
+      );
+      throw new Error(`ERR_UNTRUSTED_AUDIO_ORIGIN: Rejected audio from '${audioOrigin}'.`);
     }
 
     const rawText = input.text.trim();
     const detection = await this.detectVoiceCommand(rawText);
     const mode = input.mode ?? 'PUSH_TO_TALK';
+
+    // Offline Emergency Stop spoken directly always executes even while paused or without cloud
+    if (/\b(emergency\s+stop|stop\s+everything|halt\s+all|abort\s+all|panic\s+stop)\b/i.test(rawText)) {
+      await this.triggerEmergencyStop('ui', `Voice emergency stop: ${rawText.slice(0, 80)}`);
+      return {
+        detection,
+        replyText: 'Emergency Stop activated. Camera, microphone, and all desktop inputs have been halted.',
+        spokenLanguage: detection.language,
+        intent: 'EMERGENCY_STOP',
+        actionTaken: 'BLOCKED',
+        navigateTo: null,
+        plan: null,
+        wakeTriggered: detection.wakeWordDetected,
+        audioBase64: null,
+        audioMimeType: null,
+      };
+    }
+
+    if (this.emergencyStopActive || this.state.globalControls.globalEmergencyStop) {
+      throw new Error('ERR_EMERGENCY_STOP_ACTIVE: Voice commands are paused while Emergency Stop is active.');
+    }
+
+    if (!this.state.globalControls.globalVoiceControl) {
+      throw new Error('ERR_VOICE_DISABLED: Global Voice Control switch is OFF.');
+    }
+
+    if (input.backgroundContext && !this.state.globalControls.backgroundOperation) {
+      throw new Error('ERR_BACKGROUND_DISABLED: Background operation is disabled.');
+    }
+
+    if (mode === 'WAKE_WORD' && !this.state.globalControls.wakeWordDetection) {
+      return {
+        detection,
+        replyText: 'Wake-word detection is disabled in Global Controls. Use Push-to-Talk if enabled.',
+        spokenLanguage: detection.language,
+        intent: 'WAKE_WORD_IGNORED',
+        actionTaken: 'WAKE_WORD_IGNORED',
+        navigateTo: null,
+        plan: null,
+        audioBase64: null,
+        audioMimeType: null,
+      };
+    }
+
+    if (mode === 'PUSH_TO_TALK' && !this.state.globalControls.pushToTalk) {
+      throw new Error('ERR_PTT_DISABLED: Push-to-Talk switch is disabled in Global Controls.');
+    }
 
     const pendingConfirmMatch =
       this.pendingBrowserSearch &&
@@ -2038,6 +2405,42 @@ export class JarvisHostEngine {
         intent: 'IN_APP_NAVIGATION',
         actionTaken: 'NAVIGATED',
         navigateTo: navMatch.page,
+        plan: null,
+        wakeTriggered: detection.wakeWordDetected,
+        audioBase64: audio?.audioBase64 ?? null,
+        audioMimeType: audio?.mimeType ?? null,
+      };
+    }
+
+    // Delegate canonical window switching, virtual desktops, & active-app contextual actions to unified Global Command Router
+    if (
+      /\b(switch|go)\b.*\b(previous|last)\s+window\b/i.test(cmdLower) ||
+      /\b(next|previous)\s+(?:virtual\s+)?desktop\b/i.test(cmdLower) ||
+      /\bselect\s+(?:the\s+)?(?:current\s+)?column\b/i.test(cmdLower) ||
+      /\bopen\s+(?:a\s+)?new\s+tab\b/i.test(cmdLower) ||
+      /\b(?:open|toggle|show)\s+(?:the\s+)?integrated\s+terminal\b/i.test(cmdLower)
+    ) {
+      const routed = await this.routeGlobalCommand({
+        modality: 'voice',
+        rawInput: command,
+        triggerSource: mode,
+        audioOrigin,
+        backgroundContext: Boolean(input.backgroundContext),
+      });
+      const audio = input.speakAudio
+        ? await synthesizeVoiceSpeechWithGemini({ text: routed.summary }).catch(() => null)
+        : null;
+      return {
+        detection,
+        replyText: routed.summary,
+        spokenLanguage: detection.language,
+        intent: routed.intent,
+        actionTaken: routed.accepted
+          ? routed.status === 'PENDING_APPROVAL'
+            ? 'APPROVAL_QUEUED'
+            : 'PLAN_EXECUTED'
+          : 'BLOCKED',
+        navigateTo: null,
         plan: null,
         wakeTriggered: detection.wakeWordDetected,
         audioBase64: audio?.audioBase64 ?? null,
@@ -5808,6 +6211,511 @@ export class JarvisHostEngine {
         { name: 'Operator User Manual', path: 'docs/USER_MANUAL.md', verified: fs.existsSync(manualDocPath) },
         { name: 'Release Changelog', path: 'CHANGELOG.md', verified: fs.existsSync(changelogPath) },
       ],
+    };
+  }
+
+  // ==================== Global System-Wide Control, Context & Router ====================
+
+  public getGlobalControls(): GlobalControlSettings {
+    return {
+      ...this.state.globalControls,
+      globalEmergencyStop: this.emergencyStopActive || this.state.globalControls.globalEmergencyStop,
+    };
+  }
+
+  public async updateGlobalControls(input: unknown): Promise<GlobalControlSettings> {
+    const partial = GlobalControlSettingsSchema.partial().parse(input);
+    const next: GlobalControlSettings = {
+      ...this.state.globalControls,
+      ...partial,
+    };
+    this.state.globalControls = next;
+
+    if (partial.globalEmergencyStop === true) {
+      await this.triggerEmergencyStop('ui', 'Global Emergency Stop switch enabled');
+    } else if (partial.globalEmergencyStop === false && this.emergencyStopActive) {
+      await this.resetEmergencyStop();
+    }
+
+    if (partial.wakeWordDetection !== undefined) {
+      this.state.voiceConfig = {
+        ...this.state.voiceConfig,
+        wakeWordEnabled: next.wakeWordDetection,
+      };
+    }
+
+    if (partial.activeMicrophone !== undefined) {
+      this.state.voiceConfig = {
+        ...this.state.voiceConfig,
+        inputDeviceLabel: next.activeMicrophone,
+      };
+      this.state.settings = {
+        ...this.state.settings,
+        audioInputDevice: next.activeMicrophone,
+      };
+      if (next.activeMicrophone.toLowerCase() === 'none' || !next.globalVoiceControl) {
+        this.micActive = false;
+        if (this.sidecarProc) {
+          await this.callSidecar('voice.stop_mic', {}).catch(() => undefined);
+        }
+      }
+    }
+
+    if (partial.globalVoiceControl === false) {
+      this.micActive = false;
+      if (this.sidecarProc) {
+        await this.callSidecar('voice.stop_mic', {}).catch(() => undefined);
+      }
+    }
+
+    if (partial.activeCamera !== undefined) {
+      if (next.activeCamera) {
+        this.state.visionCalibration = {
+          ...this.state.visionCalibration,
+          deviceId: next.activeCamera,
+        };
+      }
+      if (!next.activeCamera && this.cameraActive) {
+        await this.stopCamera().catch(() => undefined);
+      }
+    }
+
+    if (
+      partial.globalGestureControl === false ||
+      partial.activeCamera === null ||
+      partial.activeCamera === ''
+    ) {
+      if (this.sidecarProc) {
+        await this.callSidecar('desktop.execute', {
+          action: 'mouse.up',
+          params: { x: 0.5, y: 0.5, button: 'left' },
+          allowedExecutables: [],
+        }).catch(() => undefined);
+        await this.callSidecar('vision.background_state', {
+          globalGestureControl: next.globalGestureControl,
+          activeCamera: next.activeCamera,
+          backgroundOperation: next.backgroundOperation,
+        }).catch(() => undefined);
+      }
+      if (partial.activeCamera === null || partial.activeCamera === '') {
+        this.cameraActive = false;
+      }
+    } else if (this.sidecarProc) {
+      await this.callSidecar('vision.background_state', {
+        globalGestureControl: next.globalGestureControl,
+        activeCamera: next.activeCamera,
+        backgroundOperation: next.backgroundOperation,
+      }).catch(() => undefined);
+    }
+
+    this.persistState();
+    this.appendAudit(
+      'user:ui',
+      'security',
+      'system.global_controls_updated',
+      'global-controls',
+      'PERSONAL',
+      'SUCCESS',
+      { ...next }
+    );
+    return this.getGlobalControls();
+  }
+
+  public setLifecyclePhase(phase: 'FOREGROUND' | 'BACKGROUND_TRAY'): BackgroundServiceSnapshot {
+    if (this.lifecyclePhase !== 'STOPPED' && this.lifecyclePhase !== 'SHUTTING_DOWN') {
+      this.lifecyclePhase = phase;
+    }
+    this.appendAudit(
+      'user:ui',
+      'security',
+      'system.lifecycle_phase',
+      this.lifecyclePhase,
+      'PERSONAL',
+      'SUCCESS',
+      { lifecyclePhase: this.lifecyclePhase, backgroundOperation: this.state.globalControls.backgroundOperation }
+    );
+    return this.getBackgroundServicesSnapshot();
+  }
+
+  public async getActiveWindowContext(): Promise<ActiveWindowContext> {
+    if (this.sidecarProc) {
+      try {
+        const raw = await this.callSidecar('desktop.active_context', {});
+        return ActiveWindowContextSchema.parse(raw);
+      } catch {
+        // Fallback cleanly to current desktop snapshot below
+      }
+    }
+    return {
+      hwnd: '0x001A01',
+      title: 'JARVIS Command Center',
+      processName: 'jarvis.exe',
+      appCategory: 'unknown',
+      monitorId: 'mon_1',
+      virtualDesktopId: 'vd_1',
+      isElevated: false,
+      isLockScreen: false,
+      uiaAvailable: false,
+      supportedContextualActions: ['window_switch_previous', 'desktop_next', 'desktop_previous'],
+      capturedAt: new Date().toISOString(),
+    };
+  }
+
+  public async setDesktopTestContext(input: {
+    activeTitle?: string;
+    activeProcess?: string;
+    isLockScreen?: boolean;
+    virtualDesktopId?: string;
+  }): Promise<ActiveWindowContext> {
+    const raw = await this.callSidecar('desktop.set_test_context', input);
+    return ActiveWindowContextSchema.parse(raw);
+  }
+
+  public async reportVoiceDeviceEvent(input: unknown): Promise<BackgroundServiceSnapshot> {
+    const evt = VoiceDeviceEventSchema.parse(input);
+    const nowIso = new Date().toISOString();
+    if (evt.eventType === 'DISCONNECTED' || evt.eventType === 'DEVICE_LOST') {
+      this.voiceRecoveryState = {
+        ...this.voiceRecoveryState,
+        recoveryStatus: 'FALLBACK_ACTIVE',
+        bluetoothDeviceActive: evt.fallbackDeviceLabel.toLowerCase().includes('bluetooth'),
+        reconnectCount: this.voiceRecoveryState.reconnectCount + 1,
+        lastDisconnectReason: `Audio device lost: ${evt.deviceLabel}`,
+        lastRecoveredAt: nowIso,
+      };
+      this.state.globalControls = {
+        ...this.state.globalControls,
+        activeMicrophone: evt.fallbackDeviceLabel,
+      };
+      this.state.voiceConfig = {
+        ...this.state.voiceConfig,
+        inputDeviceLabel: evt.fallbackDeviceLabel,
+      };
+      this.micActive = !this.emergencyStopActive && this.state.globalControls.globalVoiceControl;
+    } else {
+      this.voiceRecoveryState = {
+        ...this.voiceRecoveryState,
+        recoveryStatus: 'READY',
+        bluetoothDeviceActive: evt.isBluetooth || evt.deviceLabel.toLowerCase().includes('bluetooth'),
+        reconnectCount: this.voiceRecoveryState.reconnectCount + 1,
+        lastRecoveredAt: nowIso,
+      };
+      this.state.globalControls = {
+        ...this.state.globalControls,
+        activeMicrophone: evt.deviceLabel,
+      };
+      this.state.voiceConfig = {
+        ...this.state.voiceConfig,
+        inputDeviceLabel: evt.deviceLabel,
+      };
+      this.micActive = !this.emergencyStopActive && this.state.globalControls.globalVoiceControl;
+    }
+
+    if (this.sidecarProc) {
+      await this.callSidecar('voice.device_event', evt).catch(() => undefined);
+    }
+
+    this.persistState();
+    this.appendAudit(
+      'user:voice',
+      'voice',
+      `voice.device_${evt.eventType.toLowerCase()}`,
+      evt.deviceLabel,
+      'PERSONAL',
+      'SUCCESS',
+      {
+        eventType: evt.eventType,
+        activeMicrophone: this.state.globalControls.activeMicrophone,
+        reconnectCount: this.voiceRecoveryState.reconnectCount,
+        recoveryStatus: this.voiceRecoveryState.recoveryStatus,
+      }
+    );
+    return this.getBackgroundServicesSnapshot();
+  }
+
+  public async routeGlobalCommand(input: unknown): Promise<UnifiedCommandResult> {
+    const req = UnifiedCommandRequestSchema.parse(input);
+    const activeContext = await this.getActiveWindowContext();
+    const controls = this.getGlobalControls();
+    const bgRunning =
+      !this.emergencyStopActive &&
+      controls.backgroundOperation &&
+      ((controls.globalGestureControl && Boolean(controls.activeCamera) && this.cameraActive) ||
+        (controls.globalVoiceControl && this.micActive));
+
+    const route = resolveCanonicalCommand(
+      req,
+      activeContext,
+      controls,
+      this.emergencyStopActive,
+      this.state.voiceConfig.wakeWordPhrase
+    );
+
+    if (route.errorCode === 'ERR_UNTRUSTED_AUDIO_ORIGIN') {
+      this.voiceRecoveryState.blockedMediaAudioCount += 1;
+    }
+
+    this.totalRoutedCommands += 1;
+    const nowIso = new Date().toISOString();
+
+    if (!route.accepted || !route.action) {
+      this.lastRouteDecision = {
+        modality: req.modality,
+        intent: route.intent,
+        accepted: false,
+        reason: route.reason ?? route.summary,
+        timestamp: nowIso,
+      };
+      this.appendAudit(
+        `user:${req.modality}`,
+        'desktop',
+        'command.route_blocked',
+        req.rawInput.slice(0, 80),
+        'PERSONAL',
+        'DENIED',
+        {
+          modality: req.modality,
+          intent: route.intent,
+          errorCode: route.errorCode,
+          appCategory: activeContext.appCategory,
+          processName: activeContext.processName,
+        }
+      );
+      return buildBlockedUnifiedResult(req.modality, route, activeContext, bgRunning);
+    }
+
+    if (route.action === 'system.emergency_stop') {
+      await this.triggerEmergencyStop(
+        req.modality === 'text' ? 'ui' : 'hotkey',
+        `Emergency Stop via ${req.modality}: ${req.rawInput.slice(0, 80)}`
+      );
+      this.lastRouteDecision = {
+        modality: req.modality,
+        intent: route.intent,
+        accepted: true,
+        reason: route.summary,
+        timestamp: nowIso,
+      };
+      return {
+        accepted: true,
+        status: 'EXECUTED',
+        modality: req.modality,
+        intent: route.intent,
+        action: 'system.emergency_stop',
+        summary: route.summary,
+        activeContext,
+        snapshot: null,
+        approval: null,
+        requiresConfirmation: false,
+        backgroundServicesRunning: false,
+      };
+    }
+
+    try {
+      const desktopSource =
+        req.modality === 'gesture' ? 'gesture' : req.modality === 'voice' ? 'voice' : 'ui';
+      const execResult = await this.executeDesktopAction({
+        action: route.action,
+        params: route.params,
+        source: desktopSource,
+      });
+
+      this.lastRouteDecision = {
+        modality: req.modality,
+        intent: route.intent,
+        accepted: true,
+        reason: route.summary,
+        timestamp: nowIso,
+      };
+
+      return {
+        accepted: true,
+        status: execResult.status,
+        modality: req.modality,
+        intent: route.intent,
+        action: route.action,
+        summary: route.summary,
+        activeContext,
+        snapshot: execResult.snapshot,
+        approval: execResult.approval,
+        requiresConfirmation: execResult.status === 'PENDING_APPROVAL',
+        backgroundServicesRunning: bgRunning,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Routed execution failed.';
+      const code = msg.startsWith('ERR_LOCK_SCREEN_ACTIVE')
+        ? 'ERR_LOCK_SCREEN_ACTIVE'
+        : msg.startsWith('ERR_EMERGENCY_STOP_ACTIVE')
+          ? 'ERR_EMERGENCY_STOP_ACTIVE'
+          : msg.startsWith('ERR_SECRET_DETECTED')
+            ? 'ERR_SECRET_DETECTED'
+            : 'ERR_PERMISSION_DENIED';
+      this.lastRouteDecision = {
+        modality: req.modality,
+        intent: route.intent,
+        accepted: false,
+        reason: msg,
+        timestamp: nowIso,
+      };
+      return {
+        accepted: false,
+        status: 'BLOCKED',
+        modality: req.modality,
+        intent: route.intent,
+        action: route.action,
+        summary: msg,
+        activeContext,
+        snapshot: null,
+        approval: null,
+        requiresConfirmation: false,
+        errorCode: code,
+        backgroundServicesRunning: bgRunning,
+      };
+    }
+  }
+
+  public getBackgroundServicesSnapshot(): BackgroundServiceSnapshot {
+    const controls = this.getGlobalControls();
+    const gestureRunning =
+      this.lifecyclePhase !== 'STOPPED' &&
+      !this.emergencyStopActive &&
+      controls.globalGestureControl &&
+      Boolean(controls.activeCamera) &&
+      this.cameraActive;
+    const voiceRunning =
+      this.lifecyclePhase !== 'STOPPED' &&
+      !this.emergencyStopActive &&
+      controls.globalVoiceControl &&
+      this.micActive;
+    return {
+      lifecyclePhase: this.lifecyclePhase,
+      globalControls: controls,
+      gestureService: {
+        running: gestureRunning,
+        cameraActive: this.cameraActive,
+        deviceLabel: this.cameraDeviceLabel,
+        calibrationPreserved: Boolean(this.state.visionCalibration.calibratedAt),
+        framesProcessed: 0,
+        pauseReason: this.emergencyStopActive
+          ? 'EMERGENCY_STOP'
+          : !controls.globalGestureControl
+            ? 'GLOBAL_GESTURE_DISABLED'
+            : !controls.activeCamera
+              ? 'CAMERA_DISABLED'
+              : null,
+      },
+      voiceService: {
+        running: voiceRunning,
+        micActive: this.micActive,
+        mode: this.micActive
+          ? controls.wakeWordDetection
+            ? 'WAKE_WORD'
+            : 'PUSH_TO_TALK'
+          : 'OFF',
+        deviceLabel: controls.activeMicrophone,
+        bluetoothDeviceActive: this.voiceRecoveryState.bluetoothDeviceActive,
+        recoveryStatus: this.voiceRecoveryState.recoveryStatus,
+        reconnectCount: this.voiceRecoveryState.reconnectCount,
+        lastDisconnectReason: this.voiceRecoveryState.lastDisconnectReason,
+        lastRecoveredAt: this.voiceRecoveryState.lastRecoveredAt,
+        blockedMediaAudioCount: this.voiceRecoveryState.blockedMediaAudioCount,
+      },
+      router: {
+        totalRouted: this.totalRoutedCommands,
+        lastDecision: this.lastRouteDecision,
+      },
+    };
+  }
+
+  public async shutdownHost(reason = 'Operator requested full JARVIS exit & hardware shutdown'): Promise<{
+    shutdown: boolean;
+    lifecyclePhase: string;
+    cameraActive: boolean;
+    micActive: boolean;
+    inputsReleased: boolean;
+    revokedRemoteSessions: number;
+    cancelledTerminalJobs: number;
+    cancelledWorkflowRuns: number;
+    calibrationSaved: boolean;
+  }> {
+    this.lifecyclePhase = 'SHUTTING_DOWN';
+    const stoppedAt = new Date().toISOString();
+
+    if (this.sidecarProc) {
+      await this.callSidecar('desktop.execute', {
+        action: 'mouse.up',
+        params: { x: 0.5, y: 0.5, button: 'left' },
+        allowedExecutables: [],
+      }).catch(() => undefined);
+      await this.callSidecar('core.shutdown', { reason }).catch(() => undefined);
+    }
+
+    this.cameraActive = false;
+    this.cameraDeviceLabel = null;
+    this.micActive = false;
+
+    let cancelledTerminalJobs = 0;
+    for (const job of this.state.terminalJobs) {
+      if (job.status === 'RUNNING' || job.status === 'PENDING_APPROVAL') {
+        job.status = 'CANCELLED';
+        job.finishedAt = stoppedAt;
+        cancelledTerminalJobs += 1;
+      }
+    }
+
+    let cancelledWorkflowRuns = 0;
+    for (const run of this.state.workflowRuns) {
+      if (run.status === 'RUNNING' || run.status === 'PAUSED' || run.status === 'AWAITING_APPROVAL') {
+        run.status = 'CANCELLED';
+        run.finishedAt = stoppedAt;
+        cancelledWorkflowRuns += 1;
+        this.wakeRunWaiter(run.id);
+      }
+    }
+
+    this.state.remoteConfig = { ...this.state.remoteConfig, enabled: false };
+    this.remoteTunnelConnectedSince = null;
+    this.remotePairingTickets.clear();
+    this.remoteChallenges.clear();
+    let revokedRemoteSessions = 0;
+    for (const sess of this.state.remoteSessions) {
+      if (sess.status === 'ACTIVE') {
+        sess.status = 'REVOKED';
+        sess.revokedAt = stoppedAt;
+        revokedRemoteSessions += 1;
+      }
+    }
+
+    this.lifecyclePhase = 'STOPPED';
+    this.appendAudit(
+      'user:ui',
+      'security',
+      'system.full_shutdown',
+      'jarvis-host',
+      'PERSONAL',
+      'SUCCESS',
+      {
+        reason,
+        cameraStopped: true,
+        micStopped: true,
+        inputsReleased: true,
+        revokedRemoteSessions,
+        cancelledTerminalJobs,
+        cancelledWorkflowRuns,
+      }
+    );
+    this.persistState();
+
+    return {
+      shutdown: true,
+      lifecyclePhase: this.lifecyclePhase,
+      cameraActive: false,
+      micActive: false,
+      inputsReleased: true,
+      revokedRemoteSessions,
+      cancelledTerminalJobs,
+      cancelledWorkflowRuns,
+      calibrationSaved: Boolean(this.state.visionCalibration.calibratedAt),
     };
   }
 }

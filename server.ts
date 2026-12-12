@@ -111,6 +111,18 @@ async function startServer(): Promise<void> {
     res.json(status);
   });
 
+  app.post('/api/system/rotate-ipc-key', requireLocalAuth, async (_req, res) => {
+    try {
+      const rotated = await hostEngine.rotateIpcKey();
+      res.json(rotated);
+    } catch (err) {
+      res.status(500).json({
+        code: 'ERR_SIDECAR_UNAVAILABLE',
+        message: err instanceof Error ? err.message : 'Unable to rotate IPC HMAC key.',
+      });
+    }
+  });
+
   app.get('/api/settings', requireLocalAuth, (_req, res) => {
     res.json(hostEngine.getSettings());
   });
@@ -179,9 +191,14 @@ async function startServer(): Promise<void> {
       const updated = await hostEngine.updateVisionCalibration(req.body);
       res.json(updated);
     } catch (err) {
-      res.status(400).json({
-        code: 'ERR_VALIDATION_FAILED',
-        message: err instanceof Error ? err.message : 'Invalid calibration payload.',
+      const msg = err instanceof Error ? err.message : 'Invalid calibration payload.';
+      const isHmacError = msg.startsWith('ERR_AUTH_INVALID');
+      const statusSnap = hostEngine.getStatus();
+      res.status(isHmacError ? 403 : 400).json({
+        code: isHmacError ? 'ERR_AUTH_INVALID' : 'ERR_VALIDATION_FAILED',
+        message: msg,
+        hmacStage: isHmacError ? statusSnap.sidecar.hmacFailureStage : null,
+        hmacMismatchDetail: isHmacError ? statusSnap.sidecar.hmacMismatchDetail : null,
       });
     }
   });
@@ -503,6 +520,8 @@ async function startServer(): Promise<void> {
         text: z.string().trim().min(1).max(2000),
         mode: z.enum(['WAKE_WORD', 'PUSH_TO_TALK']).optional(),
         speakAudio: z.boolean().optional(),
+        audioOrigin: z.enum(['microphone', 'web_media', 'tts_loopback', 'system_audio', 'companion']).optional(),
+        backgroundContext: z.boolean().optional(),
       })
       .safeParse(req.body);
     if (!parsed.success) {
@@ -514,7 +533,14 @@ async function startServer(): Promise<void> {
       res.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Voice response failed.';
-      const status = message.startsWith('ERR_EMERGENCY_STOP_ACTIVE') ? 403 : 500;
+      const status =
+        message.startsWith('ERR_EMERGENCY_STOP_ACTIVE') ||
+        message.startsWith('ERR_UNTRUSTED_AUDIO_ORIGIN') ||
+        message.startsWith('ERR_VOICE_DISABLED') ||
+        message.startsWith('ERR_BACKGROUND_DISABLED') ||
+        message.startsWith('ERR_PTT_DISABLED')
+          ? 403
+          : 500;
       res.status(status).json({
         code: message.split(':')[0] || 'ERR_VOICE_RESPONSE_FAILED',
         message,
@@ -1285,8 +1311,79 @@ async function startServer(): Promise<void> {
     res.json(hostEngine.getReleaseReadiness());
   });
 
+  // ==================== Global System-Wide Voice & Gesture Routes (All Auth Protected) ====================
+
+  app.get('/api/system/global-controls', requireLocalAuth, (_req, res) => {
+    res.json(hostEngine.getGlobalControls());
+  });
+
+  app.put('/api/system/global-controls', requireLocalAuth, async (req, res) => {
+    try {
+      const updated = await hostEngine.updateGlobalControls(req.body);
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({
+        code: 'ERR_VALIDATION_FAILED',
+        message: err instanceof Error ? err.message : 'Invalid global control settings.',
+      });
+    }
+  });
+
+  app.get('/api/system/background-services', requireLocalAuth, (_req, res) => {
+    res.json(hostEngine.getBackgroundServicesSnapshot());
+  });
+
+  app.post('/api/system/lifecycle', requireLocalAuth, (req, res) => {
+    const phase = req.body?.phase === 'BACKGROUND_TRAY' ? 'BACKGROUND_TRAY' : 'FOREGROUND';
+    res.json(hostEngine.setLifecyclePhase(phase));
+  });
+
+  app.post('/api/system/shutdown', requireLocalAuth, async (req, res) => {
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 160)
+        : 'Operator requested full JARVIS exit & hardware shutdown';
+    res.json(await hostEngine.shutdownHost(reason));
+  });
+
+  app.get('/api/desktop/active-context', requireLocalAuth, async (_req, res) => {
+    res.json(await hostEngine.getActiveWindowContext());
+  });
+
+  app.post('/api/command/route', requireLocalAuth, async (req, res) => {
+    try {
+      const result = await hostEngine.routeGlobalCommand(req.body);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        code: 'ERR_VALIDATION_FAILED',
+        message: err instanceof Error ? err.message : 'Command routing failed.',
+      });
+    }
+  });
+
+  app.post('/api/voice/device-event', requireLocalAuth, async (req, res) => {
+    try {
+      const snap = await hostEngine.reportVoiceDeviceEvent(req.body);
+      res.json(snap);
+    } catch (err) {
+      res.status(400).json({
+        code: 'ERR_VALIDATION_FAILED',
+        message: err instanceof Error ? err.message : 'Invalid voice device event payload.',
+      });
+    }
+  });
+
+  const cwdDist = path.resolve(process.cwd(), 'dist');
+  const dirDist = path.resolve(import.meta.dirname, 'dist');
+  const distDir = fs.existsSync(cwdDist) ? cwdDist : dirDist;
+  const distIndexPath = path.join(distDir, 'index.html');
+  const hasBuiltClient = fs.existsSync(distIndexPath);
   const isProd =
-    process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE);
+    process.env.NODE_ENV !== 'development' &&
+    (process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE)) &&
+    hasBuiltClient;
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1295,12 +1392,9 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const cwdDist = path.resolve(process.cwd(), 'dist');
-    const dirDist = path.resolve(import.meta.dirname, 'dist');
-    const distDir = fs.existsSync(cwdDist) ? cwdDist : dirDist;
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.sendFile(distIndexPath);
     });
   }
 

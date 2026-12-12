@@ -402,6 +402,8 @@ export class LocalVoicePipeline {
   private replyAudio: HTMLAudioElement | null = null;
   private replyAudioPlaying = false;
   private recentAcousticFrames: Array<{ t: number; frame: LiveAcousticFrame }> = [];
+  private deviceChangeHandler: (() => void) | null = null;
+  private reconnecting = false;
 
   public getRecentAcousticSignature(): LiveAcousticFrame | null {
     const cutoff = performance.now() - 4500;
@@ -421,6 +423,12 @@ export class LocalVoicePipeline {
       onBargeIn: () => void;
       onError: (message: string) => void;
       onStatusNotice?: (notice: string | null) => void;
+      onDeviceEvent?: (evt: {
+        eventType: 'DISCONNECTED' | 'RECONNECTED' | 'DEVICE_LOST';
+        deviceId: string;
+        deviceLabel: string;
+        isBluetooth: boolean;
+      }) => void;
     }
   ): Promise<string> {
     this.stop();
@@ -691,12 +699,82 @@ export class LocalVoicePipeline {
       startRecognition();
     }
 
-    const trackLabel = stream.getAudioTracks()[0]?.label || config.inputDeviceLabel;
+    const audioTrack = stream.getAudioTracks()[0];
+    const trackLabel = audioTrack?.label || config.inputDeviceLabel;
+    const trackDeviceId = audioTrack?.getSettings?.().deviceId || config.inputDeviceId || 'default';
+    const isBt = /bluetooth|airpods|buds|headset|hands-free|hfp|wh-|wf-/i.test(trackLabel);
+
+    const triggerDeviceRecovery = async (
+      reason: 'DISCONNECTED' | 'DEVICE_LOST',
+      lostLabel: string
+    ) => {
+      if (!this.active || this.reconnecting) return;
+      this.reconnecting = true;
+      callbacks.onDeviceEvent?.({
+        eventType: reason,
+        deviceId: trackDeviceId,
+        deviceLabel: lostLabel,
+        isBluetooth: isBt,
+      });
+      callbacks.onStatusNotice?.(
+        `Audio device "${lostLabel}" disconnected — recovering fallback microphone...`
+      );
+      try {
+        const nextLabel = await this.start(
+          { ...config, inputDeviceId: 'default', inputDeviceLabel: 'System Default Microphone' },
+          _mode,
+          callbacks
+        );
+        callbacks.onDeviceEvent?.({
+          eventType: 'RECONNECTED',
+          deviceId: 'default',
+          deviceLabel: nextLabel,
+          isBluetooth: /bluetooth|airpods|buds|headset|hands-free/i.test(nextLabel),
+        });
+        callbacks.onStatusNotice?.(`Audio input recovered automatically (${nextLabel}).`);
+      } catch {
+        callbacks.onError(`Audio input "${lostLabel}" disconnected and no fallback microphone responded.`);
+      } finally {
+        this.reconnecting = false;
+      }
+    };
+
+    if (audioTrack) {
+      audioTrack.onended = () => {
+        if (this.active) {
+          void triggerDeviceRecovery('DEVICE_LOST', trackLabel);
+        }
+      };
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+      const onDeviceChange = async () => {
+        if (!this.active || this.reconnecting) return;
+        const tracks = this.stream?.getAudioTracks() ?? [];
+        const ended = tracks.length === 0 || tracks.every((t) => t.readyState === 'ended');
+        if (ended) {
+          void triggerDeviceRecovery('DISCONNECTED', trackLabel);
+        }
+      };
+      this.deviceChangeHandler = () => {
+        void onDeviceChange();
+      };
+      navigator.mediaDevices.addEventListener('devicechange', this.deviceChangeHandler);
+    }
+
     return trackLabel;
   }
 
   public stop(): void {
     this.active = false;
+    if (
+      this.deviceChangeHandler &&
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices?.removeEventListener
+    ) {
+      navigator.mediaDevices.removeEventListener('devicechange', this.deviceChangeHandler);
+      this.deviceChangeHandler = null;
+    }
     if (this.restartTimer !== null) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -732,6 +810,7 @@ export class LocalVoicePipeline {
     }
     if (this.stream) {
       for (const track of this.stream.getTracks()) {
+        track.onended = null;
         track.stop();
       }
       this.stream = null;

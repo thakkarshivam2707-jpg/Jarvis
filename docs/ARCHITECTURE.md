@@ -196,8 +196,22 @@ jarvis/
 6. Rust generates a single-use `ApprovalGrant` bound to `command_hash + cwd + shell + 60s TTL` and logs approval in `audit_logs`.
 7. Sidecar `terminal/runner.py` verifies `sha256(command) == grant.command_hash`, executes exact string without shell-template mutation, streams stdout/stderr, verifies exit code, and reports outcome to `audit_logs`.
 
-### 6.2 Local Camera & Gesture Flow
-1. User explicitly toggles Camera ON → `vision/camera_manager.py` opens DirectShow/MSMF device.
-2. Frames stay strictly in local RAM (`numpy` buffer); preview sent to UI via throttled local shared frame / localhost stream; **never uploaded**.
-3. MediaPipe extracts 21 landmarks + confidence → `gesture/state_machine.py` evaluates `IDLE → DETECTED → ACTIVATED → EXECUTING → RELEASED`.
-4. If gesture is active & not paused, mapped desktop action is checked against `PermissionEngine` allowlist before calling Win32 `SendInput`.
+### 6.2 Local Camera, Calibration, HMAC IPC & Global Gesture Flow
+1. User explicitly toggles Camera ON → local MediaPipe 21-landmark tracker captures video strictly in RAM (**never uploaded**).
+2. `Calibrate Span` captures >= 8 steady frames of an open, neutral palm, verifies landmark confidence & wrist/span variance, persists the calibrated `neutralPalmSpan` + target display + pointer sensitivity to disk, and reloads it automatically on subsequent launches.
+3. All host ↔ Python sidecar RPC payloads pass through `canonicalIpcJson` / `canonical_ipc_dumps` (fixed 6-decimal non-scientific float formatting with sorted keys) and constant-time HMAC-SHA256 verification backed by a persistent `0600` `ipc-keyring.json` with deliberate rotation support (`POST /api/system/rotate-ipc-key`).
+4. MediaPipe landmarks feed the 7-state FSM (`IDLE → DETECTED → RECOGNIZING → ACTIVATED → EXECUTING → COOLDOWN → RELEASED`) with One-Euro smoothing, temporal stabilization, `MIDDLE_PINCH` right-click, hold-to-drag (`mouse.down`/`mouse.move`/`mouse.up`), and guaranteed button release on hand loss or Emergency Stop.
+5. After Permission Engine checks, global desktop actions execute via Tauri Rust `SendInput` (`src-tauri/src/desktop/mod.rs`) or Python Win32 `SendInput` (`jarvis_core/desktop/controller.py`) across all virtual-desktop monitors and background system tray mode.
+
+---
+
+## 7. Global System-Wide Operation, Unified Router & Lifecycle
+
+1. **Canonical Shared Command Router (`server/commandRouter.ts` & `jarvis_core/router.py`):** Voice transcripts, discrete gestures (`Swipe Left`, `Swipe Up`, etc.), and typed text commands normalize into a single `UnifiedCommandRequest` (`modality`, `intent`, `params`, `audioOrigin`, `backgroundContext`, `confirmed`). All three modalities share identical intent normalization, active-window context checks, confirmation rules, and Win32 execution.
+2. **Active Foreground Window & UIA Context (`desktop/mod.rs` & `desktop/controller.py`):** Resolves `GetForegroundWindow`, `GetWindowThreadProcessId`, `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW`, `MonitorFromWindow`, and `OpenInputDesktop` lock-screen detection. Exposes `processName`, `appCategory`, `isElevated`, `isLockScreen`, and supported contextual actions without continuous screen capture.
+3. **Background Lifecycle vs Full Shutdown:**
+   - `BACKGROUND_TRAY` (`POST /api/system/lifecycle`): Window minimized to tray; global gesture ticker / native sidecar camera loop and wake-word voice pipeline remain active while `globalControls.backgroundOperation` is enabled.
+   - `SHUTDOWN` (`POST /api/system/shutdown`): Stops camera and microphone streams, releases held mouse/keyboard states (`mouse.up` / `desktop_release_all_inputs`), revokes remote sessions, cancels running terminal jobs & workflow runs, persists calibration/settings, and shuts down the sidecar cleanly.
+4. **Bluetooth & Audio Hot-Swap Recovery:** `LocalVoicePipeline` monitors `MediaStreamTrack.onended` and `navigator.mediaDevices` `devicechange`, reporting disconnect events to `POST /api/voice/device-event` (`VoiceLifecycleManager`) and automatically failing over to the system default microphone so background voice control never silently dies when a Bluetooth headset disconnects.
+
+

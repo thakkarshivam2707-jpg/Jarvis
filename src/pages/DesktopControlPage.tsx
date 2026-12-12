@@ -157,8 +157,8 @@ export function DesktopControlPage() {
             </h1>
             <p className="text-xs text-slate-400 max-w-2xl">
               {desktopState?.driverMode === 'win32_native'
-                ? 'Native Win32 user32 input, multi-monitor placement, and allowlisted subprocess launch are active.'
-                : 'Running on non-Windows host in verified dry-run mode; Win32 SendInput/SetCursorPos bindings activate automatically on Windows 10/11.'}
+                ? 'Native Win32 SendInput global pointer/keyboard control, virtual-desktop multi-monitor placement, and allowlisted subprocess launch are active across your entire Windows desktop (even when minimized to tray).'
+                : 'Running on non-Windows host in verified dry-run mode; Win32 SendInput virtual-desktop global bindings activate automatically on Windows 10/11.'}
             </p>
           </div>
 

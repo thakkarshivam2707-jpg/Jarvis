@@ -54,6 +54,7 @@ export function FloatingHud() {
     resetEmergencyStop,
     setActivePage,
     setMinimizedToTray,
+    activeWindowContext,
   } = useJarvis();
 
   const [pos, setPos] = useState({ x: 24, y: 80 });
@@ -361,6 +362,13 @@ export function FloatingHud() {
               Approvals: {status?.pendingApprovalsCount ?? 0}
             </span>
           </div>
+
+          {activeWindowContext && (
+            <div className="text-[11px] font-mono text-slate-400 truncate border-t border-white/8 pt-2">
+              Target: {activeWindowContext.processName} · {activeWindowContext.appCategory}
+              {activeWindowContext.isLockScreen ? ' · Locked' : activeWindowContext.isElevated ? ' · Elevated' : ''}
+            </div>
+          )}
 
           <div className="flex items-center gap-2 border-t border-white/8 pt-2.5">
             <button

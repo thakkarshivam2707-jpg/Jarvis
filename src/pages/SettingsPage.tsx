@@ -12,6 +12,9 @@ export function SettingsPage() {
     voiceRms,
     voiceEnrolling,
     voiceEnrollProgress,
+    globalControls,
+    backgroundServices,
+    updateGlobalControls,
     saveSettings,
     saveVoiceConfig,
     refreshVoiceCapabilities,
@@ -215,6 +218,168 @@ export function SettingsPage() {
               checked={draft.minimizeToTrayOnClose}
               onChange={(e) => setDraft({ ...draft, minimizeToTrayOnClose: e.target.checked })}
               className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+        </div>
+      </section>
+
+      {/* 8 Independent Global System-Wide Control Switches */}
+      <section className="rounded-xl border border-white/10 bg-[#0B1221] p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-white/8 pb-4">
+          <div>
+            <h2 className="font-[Outfit] text-lg font-medium text-white">
+              Global System-Wide Control Switches
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Eight independent OS-wide safety and hardware switches. Disabling one modality never locks out the others.
+            </p>
+          </div>
+          {backgroundServices && (
+            <div className="text-[11px] font-mono tabular-nums text-slate-400">
+              Phase: {backgroundServices.lifecyclePhase} · Voice: {backgroundServices.voiceService.recoveryStatus}
+              {backgroundServices.voiceService.bluetoothDeviceActive ? ' · BT Active' : ''}
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <label className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#050811] border border-white/10 cursor-pointer">
+            <div>
+              <div className="font-medium text-slate-200">1. Global Voice Control</div>
+              <div className="text-slate-400">Allow voice command routing across all apps and tabs.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={globalControls.globalVoiceControl}
+              onChange={(e) =>
+                void updateGlobalControls({ globalVoiceControl: e.target.checked }).catch((err) =>
+                  setError(err instanceof Error ? err.message : 'Failed to update switch')
+                )
+              }
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#050811] border border-white/10 cursor-pointer">
+            <div>
+              <div className="font-medium text-slate-200">2. Global Gesture Control</div>
+              <div className="text-slate-400">Allow background camera hand gestures to drive OS input.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={globalControls.globalGestureControl}
+              onChange={(e) =>
+                void updateGlobalControls({ globalGestureControl: e.target.checked }).catch((err) =>
+                  setError(err instanceof Error ? err.message : 'Failed to update switch')
+                )
+              }
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#050811] border border-white/10 cursor-pointer">
+            <div>
+              <div className="font-medium text-slate-200">3. Wake Word Detection</div>
+              <div className="text-slate-400">Enable hands-free &quot;{voiceDraft.wakeWordPhrase}&quot; spotting.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={globalControls.wakeWordDetection}
+              onChange={(e) =>
+                void updateGlobalControls({ wakeWordDetection: e.target.checked }).catch((err) =>
+                  setError(err instanceof Error ? err.message : 'Failed to update switch')
+                )
+              }
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#050811] border border-white/10 cursor-pointer">
+            <div>
+              <div className="font-medium text-slate-200">4. Push-to-Talk Fallback</div>
+              <div className="text-slate-400">Allow explicit Push-to-Talk even if Wake Word is off.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={globalControls.pushToTalk}
+              onChange={(e) =>
+                void updateGlobalControls({ pushToTalk: e.target.checked }).catch((err) =>
+                  setError(err instanceof Error ? err.message : 'Failed to update switch')
+                )
+              }
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#050811] border border-white/10 cursor-pointer">
+            <div>
+              <div className="font-medium text-slate-200">5. Background Operation</div>
+              <div className="text-slate-400">Keep voice &amp; gesture services active when minimized to tray.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={globalControls.backgroundOperation}
+              onChange={(e) =>
+                void updateGlobalControls({ backgroundOperation: e.target.checked }).catch((err) =>
+                  setError(err instanceof Error ? err.message : 'Failed to update switch')
+                )
+              }
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#050811] border border-white/10 cursor-pointer">
+            <div>
+              <div className="font-medium text-slate-200">6. Active Camera Hardware</div>
+              <div className="text-slate-400">Master hardware gate for local webcam tracking.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(globalControls.activeCamera)}
+              onChange={(e) =>
+                void updateGlobalControls({ activeCamera: e.target.checked ? 'default' : null }).catch((err) =>
+                  setError(err instanceof Error ? err.message : 'Failed to update switch')
+                )
+              }
+              className="w-4 h-4 accent-cyan-400"
+            />
+          </label>
+
+          <label className="space-y-1.5 p-3 rounded-lg bg-[#050811] border border-white/10">
+            <span className="font-medium text-slate-200 block">7. Active Microphone Route</span>
+            <select
+              value={globalControls.activeMicrophone}
+              onChange={(e) =>
+                void updateGlobalControls({ activeMicrophone: e.target.value }).catch((err) =>
+                  setError(err instanceof Error ? err.message : 'Failed to update microphone switch')
+                )
+              }
+              className="w-full px-2.5 py-1.5 rounded bg-[#0B1221] border border-white/15 text-xs text-white"
+            >
+              <option value="System Default">System Default</option>
+              <option value="None">None (Microphone Disabled)</option>
+              {inputDevices.map((d) => (
+                <option key={d.deviceId} value={d.label}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[#050811] border border-rose-500/30 cursor-pointer">
+            <div>
+              <div className="font-medium text-rose-200">8. Global Emergency Stop</div>
+              <div className="text-slate-400">Immediate OS-wide cutoff of camera, mic, and input dispatch.</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={globalControls.globalEmergencyStop}
+              onChange={(e) =>
+                void updateGlobalControls({ globalEmergencyStop: e.target.checked }).catch((err) =>
+                  setError(err instanceof Error ? err.message : 'Failed to update Emergency Stop')
+                )
+              }
+              className="w-4 h-4 accent-rose-500"
             />
           </label>
         </div>

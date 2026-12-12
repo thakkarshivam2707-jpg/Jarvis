@@ -1,17 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Camera, CameraOff, Crosshair, Hand, RefreshCw, Save, ShieldCheck } from 'lucide-react';
-import { TrackedHand, VisionCalibrationProfile } from '../../packages/shared-contracts/src/index';
+import { Camera, CameraOff, Crosshair, Hand, Monitor, RefreshCw, Save, ShieldCheck } from 'lucide-react';
+import { HandLandmark, TrackedHand, VisionCalibrationProfile } from '../../packages/shared-contracts/src/index';
 import { useJarvis } from '../state/JarvisContext';
 import { HAND_CONNECTIONS } from '../vision/handGeometry';
+import {
+  CALIBRATION_CAPTURE_TIMEOUT_MS,
+  CalibrationFrameRejectCounts,
+  MIN_CALIBRATION_FRAMES,
+  evaluateLiveCalibrationFrame,
+  normalizeLandmarkFrame,
+  summarizeCalibrationRejection,
+} from '../vision/calibrationCollector';
+
+const CALIBRATION_TARGET_FRAMES = MIN_CALIBRATION_FRAMES;
 
 export function LiveCameraPage() {
   const {
     status,
+    desktopState,
     visionCalibration,
     liveHands,
     gestureSnapshot,
     gestureControlArmed,
     setGestureControlArmed,
+    resumeGestureClutch,
     lastGestureFeedback,
     cameraRunning,
     cameraStream,
@@ -30,9 +42,12 @@ export function LiveCameraPage() {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveHandsRef = useRef<TrackedHand[]>(liveHands);
+  liveHandsRef.current = liveHands;
 
   const [calDraft, setCalDraft] = useState<VisionCalibrationProfile>(visionCalibration);
-  const [calStatusMsg, setCalStatusMsg] = useState<string | null>(null);
+  const [calStatusMsg, setCalStatusMsg] = useState<{ kind: 'ok' | 'error' | 'info'; text: string } | null>(null);
+  const [calibratingProgress, setCalibratingProgress] = useState<{ count: number; total: number } | null>(null);
 
   useEffect(() => {
     setCalDraft(visionCalibration);
@@ -140,25 +155,109 @@ export function LiveCameraPage() {
     drawOverlay(liveHands, videoRef.current);
   }, [drawOverlay, liveHands]);
 
-  const handleSaveCalibration = async (useLiveHand: boolean) => {
-    setCalStatusMsg(null);
-    const liveLandmarks = useLiveHand ? liveHands[0]?.landmarks : undefined;
-    if (useLiveHand && !liveLandmarks) {
-      setCalStatusMsg('Hold one hand clearly inside the frame before capturing neutral span.');
+  const handleCalibrateSpan = async () => {
+    if (!cameraRunning) {
+      setCalStatusMsg({ kind: 'error', text: 'Start the local camera before calibrating neutral palm span.' });
       return;
     }
+    const frames: HandLandmark[][] = [];
+    const confidences: number[] = [];
+    const rejectCounts: CalibrationFrameRejectCounts = {
+      noHand: 0,
+      lowConfidence: 0,
+      incompleteOrClipped: 0,
+      notOpenPalm: 0,
+      unstableMotion: 0,
+    };
+    let prevAccepted: { wristX: number; wristY: number; palmSpan: number } | null = null;
+    const startedAt = Date.now();
+
+    setCalStatusMsg({
+      kind: 'info',
+      text: 'Show an open, neutral palm facing the camera inside the ROI frame (collecting 30 valid frames)...',
+    });
+    setCalibratingProgress({ count: 0, total: CALIBRATION_TARGET_FRAMES });
+
     try {
-      const saved = await saveVisionCalibration(calDraft, liveLandmarks);
+      while (
+        frames.length < CALIBRATION_TARGET_FRAMES &&
+        Date.now() - startedAt < CALIBRATION_CAPTURE_TIMEOUT_MS
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 45));
+        const hand = liveHandsRef.current[0];
+        const evalRes = evaluateLiveCalibrationFrame(
+          hand,
+          calDraft.minDetectionConfidence,
+          prevAccepted
+        );
+        if (!evalRes.accepted || !hand || !evalRes.wrist) {
+          if (evalRes.reasonKey) {
+            rejectCounts[evalRes.reasonKey] += 1;
+          }
+          continue;
+        }
+        frames.push(normalizeLandmarkFrame(hand.landmarks));
+        confidences.push(Number(hand.confidence.toFixed(4)));
+        prevAccepted = {
+          wristX: evalRes.wrist.x,
+          wristY: evalRes.wrist.y,
+          palmSpan: evalRes.palmSpan,
+        };
+        setCalibratingProgress({ count: frames.length, total: CALIBRATION_TARGET_FRAMES });
+      }
+
+      if (frames.length < CALIBRATION_TARGET_FRAMES) {
+        setCalStatusMsg({
+          kind: 'error',
+          text: summarizeCalibrationRejection(frames.length, CALIBRATION_TARGET_FRAMES, rejectCounts),
+        });
+        return;
+      }
+
+      const activeDevice = cameraDevices.find((d) => d.deviceId === selectedCameraId);
+      const payloadDraft: VisionCalibrationProfile = {
+        ...calDraft,
+        deviceId: selectedCameraId || calDraft.deviceId || 'default',
+        deviceLabel: activeDevice?.label || calDraft.deviceLabel || 'Local Webcam',
+      };
+
+      const saved = await saveVisionCalibration(payloadDraft, frames, confidences);
       setCalDraft(saved);
-      setCalStatusMsg(
-        useLiveHand
-          ? `Neutral palm span calibrated (${saved.neutralPalmSpan.toFixed(3)}) and saved.`
-          : 'Calibration thresholds saved.'
-      );
+      setCalStatusMsg({
+        kind: 'ok',
+        text: `Calibrated median neutral palm span ${saved.neutralPalmSpan.toFixed(4)} across ${saved.calibrationSampleCount ?? frames.length} valid frames (rejected ${saved.calibrationRejectedCount ?? 0}).`,
+      });
     } catch (err) {
-      setCalStatusMsg(err instanceof Error ? err.message : 'Calibration update failed.');
+      setCalStatusMsg({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Multi-frame calibration failed.',
+      });
+    } finally {
+      setCalibratingProgress(null);
     }
   };
+
+  const handleSaveThresholds = async () => {
+    setCalStatusMsg(null);
+    try {
+      const saved = await saveVisionCalibration(calDraft);
+      setCalDraft(saved);
+      setCalStatusMsg({
+        kind: 'ok',
+        text: 'Vision thresholds, target monitor, and desktop sensitivity saved.',
+      });
+    } catch (err) {
+      setCalStatusMsg({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Calibration update failed.',
+      });
+    }
+  };
+
+  const primaryHandConf = liveHands[0]?.confidence ?? 0;
+  const gestureConf = gestureSnapshot?.gestureConfidence ?? gestureSnapshot?.confidence ?? 0;
+  const execStatus = gestureSnapshot?.actionExecutionStatus ?? 'IDLE';
+  const monitors = desktopState?.monitors ?? [];
 
   return (
     <div className="space-y-6 max-w-6xl">
@@ -208,7 +307,13 @@ export function LiveCameraPage() {
             <button
               type="button"
               disabled={!cameraRunning || Boolean(status?.emergencyStopActive)}
-              onClick={() => setGestureControlArmed((v) => !v)}
+              onClick={() => {
+                if (!gestureControlArmed) {
+                  resumeGestureClutch();
+                } else {
+                  setGestureControlArmed(false);
+                }
+              }}
               className={`flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-40 ${
                 gestureControlArmed
                   ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-100'
@@ -242,6 +347,44 @@ export function LiveCameraPage() {
           </div>
         </div>
 
+        {/* Separated Confidence & Execution Pipeline Strip */}
+        <div className="mt-4 pt-4 border-t border-white/8 grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
+          <div>
+            <div className="text-slate-400">Hand Detection Confidence</div>
+            <div className="mt-0.5 font-mono tabular-nums text-sm text-white">
+              {(primaryHandConf * 100).toFixed(1)}%
+            </div>
+          </div>
+          <div>
+            <div className="text-slate-400">Gesture Classification</div>
+            <div className="mt-0.5 font-mono tabular-nums text-sm text-cyan-300">
+              {gestureSnapshot?.detectedGesture ?? 'None'} · {(gestureConf * 100).toFixed(0)}%
+            </div>
+          </div>
+          <div>
+            <div className="text-slate-400">Action Execution Status</div>
+            <div
+              className={`mt-0.5 font-mono text-sm ${
+                execStatus === 'EXECUTED'
+                  ? 'text-emerald-300'
+                  : execStatus === 'REJECTED'
+                  ? 'text-rose-300'
+                  : 'text-slate-200'
+              }`}
+            >
+              {execStatus}
+              {gestureSnapshot?.dragActive ? ' (DRAG HOLD)' : ''}
+            </div>
+          </div>
+          <div>
+            <div className="text-slate-400">HMAC Channel & Calibrated Span</div>
+            <div className="mt-0.5 font-mono tabular-nums text-sm text-slate-200">
+              {status?.sidecar.hmacVerificationOk === false ? 'HMAC Error' : 'HMAC Verified'} ·{' '}
+              {calDraft.neutralPalmSpan.toFixed(4)}
+            </div>
+          </div>
+        </div>
+
         {cameraError && (
           <div className="mt-4 p-3 rounded-lg border border-rose-500/40 bg-rose-500/10 text-xs text-rose-200">
             {cameraError}
@@ -270,7 +413,7 @@ export function LiveCameraPage() {
                 <CameraOff className="w-8 h-8 text-slate-500" />
                 <div className="text-sm font-medium text-slate-200">Camera Inactive</div>
                 <p className="text-xs text-slate-400 max-w-md">
-                  Webcam hardware remains powered off until you click Start Local Camera. Once enabled, tracking stays active across all tabs until you click Stop Camera or trigger Emergency Stop.
+                  Webcam hardware remains powered off until you click Start Local Camera. Once enabled, tracking and global desktop control stay active across tabs and outside the JARVIS window.
                 </p>
               </div>
             )}
@@ -346,9 +489,9 @@ export function LiveCameraPage() {
             </div>
           )}
 
-          {/* Calibration Controls */}
+          {/* Calibration & Global Desktop Mapping Controls */}
           <div className="border-t border-white/8 pt-4 space-y-3 text-xs">
-            <h3 className="font-[Outfit] text-sm font-medium text-white">Camera Calibration</h3>
+            <h3 className="font-[Outfit] text-sm font-medium text-white">Calibration & Desktop Mapping</h3>
 
             <div className="flex items-center justify-between">
               <span className="text-slate-300">Max Tracked Hands</span>
@@ -369,12 +512,66 @@ export function LiveCameraPage() {
             </div>
 
             <label className="flex items-center justify-between cursor-pointer">
-              <span className="text-slate-300">Mirror Preview</span>
+              <span className="text-slate-300">Mirror Preview & Pointer X</span>
               <input
                 type="checkbox"
                 checked={calDraft.mirrored}
                 onChange={(e) => setCalDraft({ ...calDraft, mirrored: e.target.checked })}
                 className="accent-cyan-400"
+              />
+            </label>
+
+            <label className="flex items-center justify-between cursor-pointer">
+              <span className="text-slate-300">Global Windows Desktop Control</span>
+              <input
+                type="checkbox"
+                checked={calDraft.globalDesktopControl ?? true}
+                onChange={(e) =>
+                  setCalDraft({ ...calDraft, globalDesktopControl: e.target.checked })
+                }
+                className="accent-cyan-400"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <div className="flex items-center justify-between text-slate-300">
+                <span className="flex items-center gap-1.5">
+                  <Monitor className="w-3.5 h-3.5 text-cyan-400" />
+                  Target Display
+                </span>
+              </div>
+              <select
+                value={calDraft.targetMonitorId ?? 'primary'}
+                onChange={(e) => setCalDraft({ ...calDraft, targetMonitorId: e.target.value })}
+                aria-label="Target monitor for air mouse"
+                className="w-full px-2.5 py-1.5 rounded bg-[#050811] border border-white/15 text-slate-200"
+              >
+                <option value="primary">Primary Display (Auto)</option>
+                {monitors.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} ({m.width}×{m.height} · {m.scaleFactor}x)
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <div className="flex justify-between text-slate-300">
+                <span>Pointer Sensitivity</span>
+                <span className="font-mono tabular-nums text-cyan-300">
+                  {(calDraft.pointerSensitivity ?? 1.25).toFixed(2)}x
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.6}
+                max={2.5}
+                step={0.05}
+                value={calDraft.pointerSensitivity ?? 1.25}
+                onChange={(e) =>
+                  setCalDraft({ ...calDraft, pointerSensitivity: Number(e.target.value) })
+                }
+                className="w-full accent-cyan-400"
               />
             </label>
 
@@ -416,31 +613,52 @@ export function LiveCameraPage() {
               />
             </label>
 
-            <div className="text-[11px] font-mono tabular-nums text-slate-400">
-              Neutral Palm Span: {calDraft.neutralPalmSpan.toFixed(3)}
+            <div className="text-[11px] font-mono tabular-nums text-slate-400 space-y-0.5">
+              <div>Neutral Palm Span: {calDraft.neutralPalmSpan.toFixed(4)}</div>
+              <div>
+                Saved Profile:{' '}
+                {calDraft.calibratedAt
+                  ? `${new Date(calDraft.calibratedAt).toLocaleString()} (${calDraft.deviceLabel ?? 'Webcam'})`
+                  : 'Default (click Calibrate Span with open palm)'}
+              </div>
             </div>
 
             <div className="flex gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => void handleSaveCalibration(true)}
-                disabled={!cameraRunning}
+                onClick={() => void handleCalibrateSpan()}
+                disabled={!cameraRunning || calibratingProgress !== null}
                 className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-cyan-400/35 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 font-medium disabled:opacity-40 whitespace-nowrap"
               >
                 <Crosshair className="w-3.5 h-3.5" />
-                Calibrate Span
+                {calibratingProgress
+                  ? `Sampling ${calibratingProgress.count}/${calibratingProgress.total}`
+                  : 'Calibrate Span'}
               </button>
               <button
                 type="button"
-                onClick={() => void handleSaveCalibration(false)}
-                className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-slate-200 font-medium whitespace-nowrap"
+                onClick={() => void handleSaveThresholds()}
+                disabled={calibratingProgress !== null}
+                className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-slate-200 font-medium whitespace-nowrap disabled:opacity-40"
               >
                 <Save className="w-3.5 h-3.5" />
                 Save
               </button>
             </div>
 
-            {calStatusMsg && <p className="text-[11px] text-cyan-300">{calStatusMsg}</p>}
+            {calStatusMsg && (
+              <p
+                className={`text-[11px] ${
+                  calStatusMsg.kind === 'error'
+                    ? 'text-rose-300'
+                    : calStatusMsg.kind === 'ok'
+                    ? 'text-emerald-300'
+                    : 'text-cyan-300'
+                }`}
+              >
+                {calStatusMsg.text}
+              </p>
+            )}
           </div>
         </section>
       </div>

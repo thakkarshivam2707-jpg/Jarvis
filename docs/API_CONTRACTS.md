@@ -84,11 +84,13 @@
 - `core.health() -> { status: 'READY' | 'DEGRADED', modules: Record<string, string> }`
 - `core.emergency_stop() -> { halted_tasks: number }`
 
-### 4.2 Vision & Gesture (Phases 2–3)
-- `vision.start_camera(device_index: number) -> { active: boolean, fps: number }`
-- `vision.stop_camera() -> { active: boolean }`
-- Event `vision.landmarks`: `{ hands: HandLandmarks[], confidence: number, fps: number }`
-- Event `gesture.state_changed`: `{ state: 'IDLE'|'DETECTED'|'ACTIVATED'|'EXECUTING'|'RELEASED', gesture: string, confidence: number }`
+### 4.2 Vision, Gesture & Global Desktop (Phases 2–4 & 14)
+- `vision.start_camera(deviceId, deviceLabel, maxHands) -> { active: boolean }`
+- `vision.stop_camera() -> { active: boolean }` (also releases any held mouse buttons)
+- `vision.calibrate(frames[], confidences[], mirrored, maxHands, roiPadding, pointerSensitivity, targetMonitorId, globalDesktopControl) -> VisionCalibrationProfile`
+- `gesture.evaluate(hands[][21], timestampMs) -> GestureEvaluationSnapshot` (`state`: `'IDLE' | 'DETECTED' | 'RECOGNIZING' | 'ACTIVATED' | 'EXECUTING' | 'COOLDOWN' | 'RELEASED'`, `trackingConfidence`, `gestureConfidence`, `activationSeq`, `dragActive`, `shouldReleaseHeldInput`)
+- `desktop.execute(action, params, allowedExecutables)` — supports `mouse.move`, `mouse.down`, `mouse.up`, `mouse.click`, `mouse.double_click`, `mouse.right_click`, `mouse.drag_drop`, `mouse.scroll` (vertical + `HWHEEL`), `keyboard.hotkey`, `window.*`, `app.launch`, `clipboard.*`, `uia.invoke`
+- Native Tauri commands (`src-tauri/src/lib.rs`): `desktop_get_monitors()`, `desktop_get_windows()`, `desktop_execute_native(req)`, `desktop_release_all_inputs()`, plus background tray menu & `Ctrl+Shift+X` global Emergency Stop shortcut.
 
 ### 4.3 Voice & AI Brain (Phases 5–6)
 - `voice.set_devices(input_id: string, output_id: string)`
@@ -108,3 +110,13 @@
 - `jarvis://terminal-output` (`{ approval_id: string, stream: 'stdout' | 'stderr', chunk: string }`)
 - `jarvis://audit-appended` (`AuditLogDTO`)
 - `jarvis://emergency-stop` (`{ triggered_at: string, source: 'hotkey' | 'ui' | 'tray' | 'remote' }`)
+
+---
+
+## 6. Windows Hardware Verification Checklist (Run on Windows 10/11 PC)
+1. Run `cargo test` inside `src-tauri/` and `npm run tauri dev` (or build installer via `npm run tauri build`).
+2. Start Local Camera on **Live Camera** page -> hold an open palm steady -> click **Calibrate Span** -> confirm 12/12 samples succeed, restart JARVIS, and confirm `neutralPalmSpan` and camera selection reload automatically without recalibrating.
+3. Verify **Gesture Studio -> Sidecar IPC HMAC Integrity** reports `VERIFIED` during rapid landmark evaluation and after clicking **Rotate IPC HMAC Key**.
+4. Arm Gesture Dispatch, enable **Global Windows Desktop Control**, minimize/hide JARVIS to tray, and test `INDEX_POINT` cursor tracking, `PINCH` left-click, `MIDDLE_PINCH` right-click, hold-`PINCH` drag-and-drop, and `TWO_FINGER_MOVE` scroll inside Explorer/Browser/Notepad windows and across secondary monitors.
+5. Verify pressing `Ctrl+Shift+X` (or clicking Emergency Stop in tray) immediately stops camera tracking and releases any held mouse buttons.
+

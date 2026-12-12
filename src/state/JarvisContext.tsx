@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
+  ActiveWindowContext,
   AiChatMessage,
   AiPlan,
   AiPromptRequest,
@@ -7,6 +8,7 @@ import {
   AllowedAppInput,
   ApprovalRequest,
   AuditLogEntry,
+  BackgroundServiceSnapshot,
   BrowserConfirmationPrompt,
   CameraLifecycleRequest,
   CompanionAudioRoute,
@@ -14,6 +16,7 @@ import {
   CompanionPushAlert,
   DEFAULT_COMPANION_AUDIO_ROUTE,
   DEFAULT_GESTURE_CONFIG,
+  DEFAULT_GLOBAL_CONTROL_SETTINGS,
   DEFAULT_SETTINGS,
   DEFAULT_VISION_CALIBRATION,
   DEFAULT_VOICE_CONFIG,
@@ -23,6 +26,7 @@ import {
   GestureEvaluationSnapshot,
   GestureProfile,
   GestureProfileInput,
+  GlobalControlSettings,
   HandLandmark,
   MemoryItem,
   MemoryItemInput,
@@ -30,6 +34,7 @@ import {
   PairedRemoteDevice,
   PermissionPolicy,
   PermissionPolicyInput,
+  PipelineDiagnosticEntry,
   ProactiveSuggestion,
   ProfilerSnapshot,
   ReleaseReadinessChecklist,
@@ -52,6 +57,8 @@ import {
   TerminalRunnerCapability,
   ToolDefinition,
   TrackedHand,
+  UnifiedCommandRequest,
+  UnifiedCommandResult,
   VisionCalibrationProfile,
   VoiceCapabilityMatrix,
   VoiceConfig,
@@ -63,6 +70,12 @@ import {
 } from '../../packages/shared-contracts/src/index';
 import { ipcClient } from '../services/ipcClient';
 import {
+  dispatchGlobalDesktopInput,
+  fetchNativeActiveContext,
+  isTauriNativeAvailable,
+  releaseAllGlobalInputs,
+} from '../services/nativeDesktopBridge';
+import {
   LocalVoicePipeline,
   compareVoiceSignatures,
   enrollSpeakerVoice,
@@ -70,6 +83,7 @@ import {
   probeBrowserVoiceCapabilities,
 } from '../voice/voiceController';
 import { LocalGestureEngine } from '../gesture/gestureEngine';
+import { mapCameraToDesktopNormalized } from '../vision/handGeometry';
 import { LocalHandTracker } from '../vision/localHandTracker';
 import { PAGE_MANIFEST } from '../../packages/shared-contracts/src/index';
 
@@ -95,6 +109,7 @@ interface JarvisContextValue {
   approvals: ApprovalRequest[];
   gestureControlArmed: boolean;
   setGestureControlArmed: React.Dispatch<React.SetStateAction<boolean>>;
+  resumeGestureClutch: () => void;
   voiceConfig: VoiceConfig;
   voiceCapabilities: VoiceCapabilityMatrix | null;
   voiceRms: number;
@@ -116,6 +131,9 @@ interface JarvisContextValue {
   cameraFps: number;
   cameraInferenceMs: number;
   lastGestureFeedback: string | null;
+  pipelineDiagnostics: PipelineDiagnosticEntry[];
+  clearPipelineDiagnostics: () => void;
+  rotateIpcKey: () => Promise<{ keyId: string; rotatedAt: string; authenticated: boolean }>;
   airCursorPos: { x: number; y: number } | null;
   workspaceZoom: number;
   setWorkspaceZoom: React.Dispatch<React.SetStateAction<number>>;
@@ -176,7 +194,8 @@ interface JarvisContextValue {
   reinitializeCameraTracker: (calibration: VisionCalibrationProfile) => Promise<void>;
   saveVisionCalibration: (
     profile: VisionCalibrationProfile,
-    landmarks?: HandLandmark[]
+    landmarksOrFrames?: HandLandmark[] | HandLandmark[][],
+    confidences?: number[]
   ) => Promise<VisionCalibrationProfile>;
   saveGestureConfig: (config: GestureEngineConfig) => Promise<void>;
   createGestureProfile: (input: GestureProfileInput) => Promise<void>;
@@ -243,6 +262,13 @@ interface JarvisContextValue {
     createdAt: string;
   }>;
   refreshReleaseReadiness: () => Promise<ReleaseReadinessChecklist>;
+  globalControls: GlobalControlSettings;
+  activeWindowContext: ActiveWindowContext | null;
+  backgroundServices: BackgroundServiceSnapshot | null;
+  updateGlobalControls: (patch: Partial<GlobalControlSettings>) => Promise<GlobalControlSettings>;
+  routeGlobalCommand: (req: UnifiedCommandRequest) => Promise<UnifiedCommandResult>;
+  shutdownJarvisHost: (reason?: string) => Promise<void>;
+  refreshActiveWindowContext: () => Promise<ActiveWindowContext | null>;
 }
 
 const JarvisContext = createContext<JarvisContextValue | null>(null);
@@ -305,9 +331,17 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   const gestureEngineRef = useRef<LocalGestureEngine>(new LocalGestureEngine());
   const cameraRafRef = useRef<number | null>(null);
   const lastGestureDispatchMsRef = useRef<number>(0);
+  const lastMoveDispatchMsRef = useRef<number>(0);
+  const lastScrollDispatchMsRef = useRef<number>(0);
+  const lastDispatchedActivationSeqRef = useRef<number>(0);
+  const heldMouseButtonRef = useRef<'left' | 'right' | null>(null);
+  const lastDiagStateRef = useRef<string>('IDLE');
   const lastWindowCycleIdxRef = useRef<number>(0);
   const lastTabSwitchMsRef = useRef<number>(0);
   const lastAirCursorUpdateMsRef = useRef<number>(0);
+  const moveInFlightRef = useRef<boolean>(false);
+  const pendingMovePayloadRef = useRef<{ x: number; y: number; monitorId: string } | null>(null);
+  const [pipelineDiagnostics, setPipelineDiagnostics] = useState<PipelineDiagnosticEntry[]>([]);
   const [policies, setPolicies] = useState<PermissionPolicy[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [aiPlans, setAiPlans] = useState<AiPlan[]>([]);
@@ -343,6 +377,13 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   const [profilerSnapshot, setProfilerSnapshot] = useState<ProfilerSnapshot | null>(null);
   const [securityReport, setSecurityReport] = useState<SecurityAuditReport | null>(null);
   const [releaseReadiness, setReleaseReadiness] = useState<ReleaseReadinessChecklist | null>(null);
+  const [globalControls, setGlobalControls] = useState<GlobalControlSettings>(
+    DEFAULT_GLOBAL_CONTROL_SETTINGS
+  );
+  const [activeWindowContext, setActiveWindowContext] = useState<ActiveWindowContext | null>(null);
+  const [backgroundServices, setBackgroundServices] =
+    useState<BackgroundServiceSnapshot | null>(null);
+  const backgroundTickerRef = useRef<number | null>(null);
 
   const refreshVoiceCapabilities = useCallback(async () => {
     try {
@@ -390,6 +431,9 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         nextCompanionAudioRoute,
         nextProfiler,
         nextReadiness,
+        nextGlobalControls,
+        nextBgServices,
+        nextWindowContext,
       ] = await Promise.all([
         ipcClient.getStatus(),
         ipcClient.getSettings(),
@@ -420,6 +464,12 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         ipcClient.getCompanionAudioRoute().catch(() => DEFAULT_COMPANION_AUDIO_ROUTE),
         ipcClient.getProfilerSnapshot().catch(() => null),
         ipcClient.getReleaseReadiness().catch(() => null),
+        ipcClient.getGlobalControls().catch(() => DEFAULT_GLOBAL_CONTROL_SETTINGS),
+        ipcClient.getBackgroundServices().catch(() => null),
+        (isTauriNativeAvailable()
+          ? fetchNativeActiveContext().then((ctx) => ctx ?? ipcClient.getActiveWindowContext())
+          : ipcClient.getActiveWindowContext()
+        ).catch(() => null),
       ]);
       setStatus(nextStatus);
       setSettings(nextSettings);
@@ -459,6 +509,9 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       setCompanionAudioRoute(nextCompanionAudioRoute);
       if (nextProfiler) setProfilerSnapshot(nextProfiler);
       if (nextReadiness) setReleaseReadiness(nextReadiness);
+      setGlobalControls(nextGlobalControls);
+      if (nextBgServices) setBackgroundServices(nextBgServices);
+      if (nextWindowContext) setActiveWindowContext(nextWindowContext);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reach local JARVIS host');
@@ -522,7 +575,14 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
 
     const interval = setInterval(() => {
       void ipcClient.getStatus().then(setStatus).catch(() => undefined);
-    }, 6000);
+      void ipcClient.getBackgroundServices().then(setBackgroundServices).catch(() => undefined);
+      void (isTauriNativeAvailable()
+        ? fetchNativeActiveContext().then((ctx) => ctx ?? ipcClient.getActiveWindowContext())
+        : ipcClient.getActiveWindowContext()
+      )
+        .then(setActiveWindowContext)
+        .catch(() => undefined);
+    }, 4500);
     return () => {
       stopSse?.();
       setCompanionSseConnected(false);
@@ -533,6 +593,10 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       if (cameraRafRef.current !== null) {
         cancelAnimationFrame(cameraRafRef.current);
         cameraRafRef.current = null;
+      }
+      if (backgroundTickerRef.current !== null) {
+        clearInterval(backgroundTickerRef.current);
+        backgroundTickerRef.current = null;
       }
       if (cameraStreamRef.current) {
         for (const t of cameraStreamRef.current.getTracks()) t.stop();
@@ -549,6 +613,10 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       cancelAnimationFrame(cameraRafRef.current);
       cameraRafRef.current = null;
     }
+    if (backgroundTickerRef.current !== null) {
+      clearInterval(backgroundTickerRef.current);
+      backgroundTickerRef.current = null;
+    }
     if (cameraStreamRef.current) {
       for (const track of cameraStreamRef.current.getTracks()) {
         track.stop();
@@ -558,7 +626,12 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     if (cameraVideoRef.current) {
       cameraVideoRef.current.srcObject = null;
     }
+    if (heldMouseButtonRef.current) {
+      heldMouseButtonRef.current = null;
+      void releaseAllGlobalInputs();
+    }
     gestureEngineRef.current.reset();
+    lastDispatchedActivationSeqRef.current = 0;
     setCameraStream(null);
     setLiveHands([]);
     setGestureSnapshot(null);
@@ -568,9 +641,33 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     setAirCursorPos(null);
   }, []);
 
+  const appendPipelineDiagnostic = useCallback(
+    (entry: Omit<PipelineDiagnosticEntry, 'id' | 'timestamp'>) => {
+      const full: PipelineDiagnosticEntry = {
+        ...entry,
+        id: `diag_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: new Date().toISOString(),
+      };
+      setPipelineDiagnostics((prev) => [full, ...prev].slice(0, 60));
+    },
+    []
+  );
+
+  const clearPipelineDiagnostics = useCallback(() => {
+    setPipelineDiagnostics([]);
+  }, []);
+
+  const resumeGestureClutch = useCallback(() => {
+    gestureEngineRef.current.clearClutch();
+    setGestureControlArmed(true);
+    setLastGestureFeedback('Safety clutch cleared — Gestures Armed & Ready');
+  }, []);
+
   const triggerEmergencyStop = useCallback(
     async (source: 'ui' | 'hotkey' | 'tray', reason = 'Operator engaged Emergency Stop') => {
       setGestureControlArmed(false);
+      heldMouseButtonRef.current = null;
+      void releaseAllGlobalInputs();
       stopCameraHardwareLocally();
       voicePipelineRef.current.stop();
       voicePipelineRef.current.stopSpeaking();
@@ -600,6 +697,17 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     setStatus(next);
     const nextAudit = await ipcClient.queryAudit();
     setAuditLogs(nextAudit);
+  }, []);
+
+  const rotateIpcKey = useCallback(async () => {
+    const res = await ipcClient.rotateIpcKey();
+    const [nextStatus, nextAudit] = await Promise.all([
+      ipcClient.getStatus(),
+      ipcClient.queryAudit(),
+    ]);
+    setStatus(nextStatus);
+    setAuditLogs(nextAudit);
+    return res;
   }, []);
 
   const saveSettings = useCallback(async (next: SettingsMap) => {
@@ -710,6 +818,98 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   emergencyStopRef.current = Boolean(status?.emergencyStopActive);
   const activePageRef = useRef(activePage);
   activePageRef.current = activePage;
+  const globalControlsRef = useRef(globalControls);
+  globalControlsRef.current = globalControls;
+  const minimizedToTrayRef = useRef(minimizedToTray);
+  minimizedToTrayRef.current = minimizedToTray;
+
+  useEffect(() => {
+    if (loading) return;
+    void ipcClient
+      .setLifecyclePhase(minimizedToTray ? 'BACKGROUND_TRAY' : 'FOREGROUND')
+      .then(setBackgroundServices)
+      .catch(() => undefined);
+  }, [loading, minimizedToTray]);
+
+  const refreshActiveWindowContext = useCallback(async () => {
+    const ctx = isTauriNativeAvailable()
+      ? (await fetchNativeActiveContext()) ?? (await ipcClient.getActiveWindowContext().catch(() => null))
+      : await ipcClient.getActiveWindowContext().catch(() => null);
+    if (ctx) setActiveWindowContext(ctx);
+    return ctx;
+  }, []);
+
+  const updateGlobalControls = useCallback(
+    async (patch: Partial<GlobalControlSettings>) => {
+      const saved = await ipcClient.updateGlobalControls(patch);
+      setGlobalControls(saved);
+      if (!saved.globalGestureControl || !saved.activeCamera || saved.globalEmergencyStop) {
+        if (heldMouseButtonRef.current !== null) {
+          heldMouseButtonRef.current = null;
+          void releaseAllGlobalInputs();
+        }
+        if (saved.globalEmergencyStop || !saved.activeCamera) {
+          stopCameraHardwareLocally();
+        }
+      }
+      if (!saved.globalVoiceControl || saved.activeMicrophone === 'None' || saved.globalEmergencyStop) {
+        voicePipelineRef.current.stop();
+        setVoiceVadActive(false);
+        setVoiceRms(0);
+      }
+      const [nextStatus, nextBg, nextAudit] = await Promise.all([
+        ipcClient.getStatus().catch(() => null),
+        ipcClient.getBackgroundServices().catch(() => null),
+        ipcClient.queryAudit().catch(() => null),
+      ]);
+      if (nextStatus) setStatus(nextStatus);
+      if (nextBg) setBackgroundServices(nextBg);
+      if (nextAudit) setAuditLogs(nextAudit);
+      return saved;
+    },
+    [stopCameraHardwareLocally]
+  );
+
+  const routeGlobalCommand = useCallback(async (req: UnifiedCommandRequest) => {
+    const res = await ipcClient.routeCommand(req);
+    const [nextStatus, nextDesktop, nextApprovals, nextBg, nextAudit] = await Promise.all([
+      ipcClient.getStatus().catch(() => null),
+      ipcClient.getDesktopState().catch(() => null),
+      ipcClient.listApprovals().catch(() => null),
+      ipcClient.getBackgroundServices().catch(() => null),
+      ipcClient.queryAudit().catch(() => null),
+    ]);
+    if (nextStatus) setStatus(nextStatus);
+    if (nextDesktop) setDesktopState(nextDesktop);
+    if (nextApprovals) setApprovals(nextApprovals);
+    if (nextBg) setBackgroundServices(nextBg);
+    if (nextAudit) setAuditLogs(nextAudit);
+    return res;
+  }, []);
+
+  const shutdownJarvisHost = useCallback(
+    async (reason = 'Operator requested full JARVIS exit') => {
+      setGestureControlArmed(false);
+      heldMouseButtonRef.current = null;
+      await releaseAllGlobalInputs().catch(() => undefined);
+      stopCameraHardwareLocally();
+      voicePipelineRef.current.stop();
+      voicePipelineRef.current.stopSpeaking();
+      setVoiceSpeaking(false);
+      setVoiceVadActive(false);
+      setVoiceRms(0);
+      await ipcClient.shutdownHost(reason).catch(() => undefined);
+      const [nextStatus, nextBg, nextAudit] = await Promise.all([
+        ipcClient.getStatus().catch(() => null),
+        ipcClient.getBackgroundServices().catch(() => null),
+        ipcClient.queryAudit().catch(() => null),
+      ]);
+      if (nextStatus) setStatus(nextStatus);
+      if (nextBg) setBackgroundServices(nextBg);
+      if (nextAudit) setAuditLogs(nextAudit);
+    },
+    [stopCameraHardwareLocally]
+  );
 
   useEffect(() => {
     if (status?.emergencyStopActive && cameraRunning) {
@@ -724,15 +924,33 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const saveVisionCalibration = useCallback(
-    async (profile: VisionCalibrationProfile, landmarks?: HandLandmark[]) => {
-      const saved = await ipcClient.updateVisionCalibration(profile, landmarks);
-      setVisionCalibration(saved);
-      if (cameraTrackerRef.current && cameraRunning) {
-        await cameraTrackerRef.current.ensureInitialized(saved).catch(() => undefined);
+    async (
+      profile: VisionCalibrationProfile,
+      landmarksOrFrames?: HandLandmark[] | HandLandmark[][],
+      confidences?: number[]
+    ) => {
+      try {
+        const saved = await ipcClient.updateVisionCalibration(
+          profile,
+          landmarksOrFrames,
+          confidences
+        );
+        setVisionCalibration(saved);
+        if (cameraTrackerRef.current && cameraRunning) {
+          await cameraTrackerRef.current.ensureInitialized(saved).catch(() => undefined);
+        }
+        const [nextStatus, nextAudit] = await Promise.all([
+          ipcClient.getStatus().catch(() => null),
+          ipcClient.queryAudit().catch(() => null),
+        ]);
+        if (nextStatus) setStatus(nextStatus);
+        if (nextAudit) setAuditLogs(nextAudit);
+        return saved;
+      } catch (err) {
+        const nextStatus = await ipcClient.getStatus().catch(() => null);
+        if (nextStatus) setStatus(nextStatus);
+        throw err;
       }
-      const nextAudit = await ipcClient.queryAudit();
-      setAuditLogs(nextAudit);
-      return saved;
     },
     [cameraRunning]
   );
@@ -1003,10 +1221,14 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
           'speechSynthesis' in window &&
           window.speechSynthesis.getVoices().length > 0;
         const shouldSpeak = opts.speakReply ?? true;
-        const res = await ipcClient.respondToVoiceCommand({
+        const inBackground =
+          typeof document !== 'undefined' ? document.hidden || minimizedToTrayRef.current : false;
+        const res = await ipcClient.respondToVoiceCommandWithOrigin({
           text,
           mode: effectiveMode,
           speakAudio: shouldSpeak && !hasBrowserVoices,
+          audioOrigin: 'microphone',
+          backgroundContext: inBackground,
         });
 
         await applyVoiceTurnResponse(res, shouldSpeak);
@@ -1059,8 +1281,23 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     async (mode: 'WAKE_WORD' | 'PUSH_TO_TALK') => {
       setVoiceError(null);
       setVoiceNotice(null);
-      if (status?.emergencyStopActive) {
+      if (status?.emergencyStopActive || globalControlsRef.current.globalEmergencyStop) {
         setVoiceError('Emergency Stop is active. Reset Emergency Stop before enabling the microphone.');
+        return false;
+      }
+      if (
+        !globalControlsRef.current.globalVoiceControl ||
+        globalControlsRef.current.activeMicrophone === 'None'
+      ) {
+        setVoiceError('Global Voice Control or Active Microphone is disabled in Global Control Settings.');
+        return false;
+      }
+      if (mode === 'WAKE_WORD' && !globalControlsRef.current.wakeWordDetection) {
+        setVoiceError('Wake Word Detection switch is turned off.');
+        return false;
+      }
+      if (mode === 'PUSH_TO_TALK' && !globalControlsRef.current.pushToTalk) {
+        setVoiceError('Push-to-Talk switch is turned off.');
         return false;
       }
       activeVoiceModeRef.current = mode;
@@ -1131,10 +1368,26 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
           onStatusNotice: (notice) => {
             setVoiceNotice(notice);
           },
+          onDeviceEvent: (evt) => {
+            void ipcClient
+              .reportVoiceDeviceEvent({
+                eventType: evt.eventType,
+                deviceId: evt.deviceId,
+                deviceLabel: evt.deviceLabel,
+                isBluetooth: evt.isBluetooth,
+                fallbackDeviceLabel: 'System Default Microphone',
+              })
+              .then(setBackgroundServices)
+              .catch(() => undefined);
+          },
         });
         const nextStatus = await ipcClient.startMic({ mode, deviceLabel });
         setStatus(nextStatus);
-        const nextAudit = await ipcClient.queryAudit().catch(() => null);
+        const [nextBg, nextAudit] = await Promise.all([
+          ipcClient.getBackgroundServices().catch(() => null),
+          ipcClient.queryAudit().catch(() => null),
+        ]);
+        if (nextBg) setBackgroundServices(nextBg);
         if (nextAudit) setAuditLogs(nextAudit);
         return true;
       } catch (err) {
@@ -1881,8 +2134,12 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
 
   const startLocalCamera = useCallback(async () => {
     setCameraError(null);
-    if (emergencyStopRef.current) {
+    if (emergencyStopRef.current || globalControlsRef.current.globalEmergencyStop) {
       setCameraError('Emergency Stop is active. Reset Emergency Stop before enabling the camera.');
+      return;
+    }
+    if (!globalControlsRef.current.globalGestureControl || !globalControlsRef.current.activeCamera) {
+      setCameraError('Global Gesture Control or Active Camera is disabled in Global Control Settings.');
       return;
     }
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -1977,10 +2234,27 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
       let lastFpsStamp = performance.now();
       let lastVideoTime = -1;
 
-      const loop = () => {
+      const processOneFrame = () => {
         const video = cameraVideoRef.current;
         const tracker = cameraTrackerRef.current;
         if (!video || !tracker || !cameraStreamRef.current) return;
+
+        if (!globalControlsRef.current.globalGestureControl || !globalControlsRef.current.activeCamera) {
+          if (heldMouseButtonRef.current !== null) {
+            heldMouseButtonRef.current = null;
+            void releaseAllGlobalInputs();
+          }
+          return;
+        }
+
+        const inBg = typeof document !== 'undefined' && (document.hidden || minimizedToTrayRef.current);
+        if (inBg && !globalControlsRef.current.backgroundOperation) {
+          if (heldMouseButtonRef.current !== null) {
+            heldMouseButtonRef.current = null;
+            void releaseAllGlobalInputs();
+          }
+          return;
+        }
 
         if (video.currentTime !== lastVideoTime && video.readyState >= 2) {
           lastVideoTime = video.currentTime;
@@ -1996,15 +2270,45 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
             gestureProfilesRef.current,
             emergencyStopRef.current
           );
-          setGestureSnapshot(snap);
+          const primaryHand = hands[0];
+          const primaryHandId = primaryHand
+            ? `hand_${primaryHand.handIndex}_${primaryHand.handedness}`
+            : 'none';
 
-          const mirrored = visionCalRef.current.mirrored;
+          const cal = visionCalRef.current;
           const visualCursor = snap.cursor
-            ? {
-                x: Number((mirrored ? 1 - snap.cursor.x : snap.cursor.x).toFixed(4)),
-                y: snap.cursor.y,
-              }
+            ? mapCameraToDesktopNormalized(snap.cursor.x, snap.cursor.y, cal)
             : null;
+          const targetMonitorId = cal.targetMonitorId || 'primary';
+          const globalControlEnabled =
+            (cal.globalDesktopControl ?? true) && globalControlsRef.current.globalGestureControl;
+
+          // Guaranteed safe release of held mouse button on hand loss, RELEASED, clutch, disarm, or stop
+          if (
+            (snap.shouldReleaseHeldInput ||
+              snap.state === 'RELEASED' ||
+              snap.state === 'IDLE' ||
+              snap.pausedByClutch ||
+              !gestureArmedRef.current ||
+              emergencyStopRef.current) &&
+            heldMouseButtonRef.current !== null
+          ) {
+            heldMouseButtonRef.current = null;
+            void releaseAllGlobalInputs();
+            appendPipelineDiagnostic({
+              stage: 'WINDOWS_EXECUTION',
+              handId: primaryHandId,
+              trackingConfidence: snap.trackingConfidence ?? 0,
+              landmarkValidity: Boolean(primaryHand),
+              recognizedGesture: snap.detectedGesture,
+              gestureConfidence: snap.gestureConfidence ?? 0,
+              fsmState: snap.state,
+              actionRequested: 'mouse.up',
+              decision: 'ACCEPTED',
+              rejectionReason: null,
+              executionResult: 'Released held mouse button safely',
+            });
+          }
 
           if (
             gestureArmedRef.current &&
@@ -2013,7 +2317,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
             visualCursor &&
             (snap.state === 'ACTIVATED' || snap.state === 'EXECUTING')
           ) {
-            if (t0 - lastAirCursorUpdateMsRef.current >= 24) {
+            if (t0 - lastAirCursorUpdateMsRef.current >= 20) {
               lastAirCursorUpdateMsRef.current = t0;
               setAirCursorPos(visualCursor);
             }
@@ -2024,7 +2328,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
             }
           }
 
-          // Smooth immediate UI DOM execution (60fps scroll & two-hand zoom) independent of host IPC throttle
+          // Smooth immediate UI DOM feedback (scroll & zoom inside JARVIS viewport when visible)
           if (
             gestureArmedRef.current &&
             !emergencyStopRef.current &&
@@ -2053,129 +2357,360 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
             }
           }
 
-          // Handle Open Palm toggle_gesture_control when camera is running
+          // Record state transitions to the 11-stage diagnostic ring buffer without spamming at 60Hz
+          const diagSig = `${snap.state}:${snap.detectedGesture ?? 'NONE'}:${snap.mappedAction ?? 'NONE'}`;
+          if (diagSig !== lastDiagStateRef.current) {
+            lastDiagStateRef.current = diagSig;
+            appendPipelineDiagnostic({
+              stage: snap.mappedAction ? 'ACTION_MAPPING' : 'STATE_MACHINE',
+              handId: primaryHandId,
+              trackingConfidence: snap.trackingConfidence ?? (primaryHand?.confidence ?? 0),
+              landmarkValidity: Boolean(primaryHand && primaryHand.landmarks.length === 21),
+              recognizedGesture: snap.detectedGesture,
+              gestureConfidence: snap.gestureConfidence ?? snap.confidence,
+              fsmState: snap.state,
+              actionRequested: snap.mappedAction,
+              decision: snap.rejectionReason ? 'REJECTED' : snap.mappedAction ? 'ACCEPTED' : 'INFO',
+              rejectionReason: snap.rejectionReason ?? null,
+              executionResult: snap.pausedByClutch ? 'Clutch paused' : null,
+            });
+          }
+
+          let finalExecStatus = snap.actionExecutionStatus ?? 'IDLE';
+
+          // 1. Open Palm strictly wakes / resumes gesture dispatch (never traps user in pause/disarm)
+          const seq = snap.activationSeq ?? 0;
+          const isNewActivation = seq > lastDispatchedActivationSeqRef.current;
+
           if (
             !emergencyStopRef.current &&
             snap.state === 'ACTIVATED' &&
+            isNewActivation &&
             snap.mappedAction === 'toggle_gesture_control' &&
-            t0 - lastGestureDispatchMsRef.current >= 450
+            t0 - lastGestureDispatchMsRef.current >= 420
           ) {
+            lastDispatchedActivationSeqRef.current = seq;
             lastGestureDispatchMsRef.current = t0;
-            setGestureControlArmed((prev) => {
-              const next = !prev;
-              setLastGestureFeedback(
-                next ? 'Open Palm -> Gesture Dispatch Armed' : 'Open Palm -> Gesture Dispatch Disarmed'
-              );
-              return next;
-            });
+            finalExecStatus = 'EXECUTED';
+            setGestureControlArmed(true);
+            setLastGestureFeedback('Open Palm -> Gestures Active & Ready');
+          } else if (
+            !emergencyStopRef.current &&
+            snap.state === 'ACTIVATED' &&
+            isNewActivation &&
+            snap.mappedAction === 'pause_gesture_control'
+          ) {
+            lastDispatchedActivationSeqRef.current = seq;
+            finalExecStatus = 'EXECUTED';
+            setLastGestureFeedback('Closed Fist -> Safety Clutch PAUSED (Open Palm to Resume)');
           } else if (
             gestureArmedRef.current &&
             !emergencyStopRef.current &&
+            !snap.pausedByClutch &&
             (snap.state === 'ACTIVATED' || snap.state === 'EXECUTING') &&
-            snap.mappedAction &&
-            t0 - lastGestureDispatchMsRef.current >= 180
+            snap.mappedAction
           ) {
-            lastGestureDispatchMsRef.current = t0;
             const dState = desktopStateRef.current;
             const focusedHwnd =
               dState?.windows.find((w) => w.focused)?.hwnd ?? dState?.windows[0]?.hwnd;
             const hostCursor = visualCursor ?? snap.cursor;
 
-            if (snap.mappedAction === 'mouse_move' && hostCursor) {
-              setLastGestureFeedback(`Index Point -> Air Mouse (${hostCursor.x.toFixed(2)}, ${hostCursor.y.toFixed(2)})`);
-              void runDesktopAction({
-                action: 'mouse.move',
-                params: { x: hostCursor.x, y: hostCursor.y },
-                source: 'gesture',
-              }).catch(() => undefined);
-            } else if (snap.mappedAction === 'left_click' && snap.state === 'ACTIVATED' && hostCursor) {
-              setLastGestureFeedback(`Pinch -> Left Click`);
-              const px = Math.round(hostCursor.x * window.innerWidth);
-              const py = Math.round(hostCursor.y * window.innerHeight);
-              const target = document.elementFromPoint(px, py) as HTMLElement | null;
-              if (target) {
-                target.focus?.();
-                target.click?.();
+            const executeNativeOrSidecar = (
+              desktopAction: Parameters<typeof dispatchGlobalDesktopInput>[0],
+              params: Record<string, unknown>,
+              label: string
+            ) => {
+              if (!globalControlEnabled) {
+                appendPipelineDiagnostic({
+                  stage: 'AUTHORIZATION',
+                  handId: primaryHandId,
+                  trackingConfidence: snap.trackingConfidence ?? 0,
+                  landmarkValidity: true,
+                  recognizedGesture: snap.activeGesture,
+                  gestureConfidence: snap.gestureConfidence ?? snap.confidence,
+                  fsmState: snap.state,
+                  actionRequested: desktopAction,
+                  decision: 'REJECTED',
+                  rejectionReason: 'Global Windows desktop control disabled in Vision Calibration',
+                  executionResult: null,
+                });
+                return;
               }
-              void runDesktopAction({
-                action: 'mouse.click',
-                params: { x: hostCursor.x, y: hostCursor.y },
-                source: 'gesture',
-              }).catch(() => undefined);
-            } else if (snap.mappedAction === 'right_click' && snap.state === 'ACTIVATED' && hostCursor) {
-              setLastGestureFeedback(`Gesture -> Right Click`);
-              void runDesktopAction({
-                action: 'mouse.right_click',
-                params: { x: hostCursor.x, y: hostCursor.y },
-                source: 'gesture',
-              }).catch(() => undefined);
-            } else if (snap.mappedAction === 'double_click' && snap.state === 'ACTIVATED' && hostCursor) {
-              setLastGestureFeedback(`Double Pinch -> Double Click`);
-              const px = Math.round(hostCursor.x * window.innerWidth);
-              const py = Math.round(hostCursor.y * window.innerHeight);
-              const target = document.elementFromPoint(px, py) as HTMLElement | null;
-              if (target) {
-                target.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+              void dispatchGlobalDesktopInput(desktopAction, params)
+                .then((res) => {
+                  if (res.snapshot) {
+                    setDesktopState(res.snapshot);
+                  }
+                  setLastGestureFeedback(`${label} [${res.driver}]`);
+                  appendPipelineDiagnostic({
+                    stage: 'EXECUTION_VERIFICATION',
+                    handId: primaryHandId,
+                    trackingConfidence: snap.trackingConfidence ?? 0,
+                    landmarkValidity: true,
+                    recognizedGesture: snap.activeGesture,
+                    gestureConfidence: snap.gestureConfidence ?? snap.confidence,
+                    fsmState: snap.state,
+                    actionRequested: desktopAction,
+                    decision: 'ACCEPTED',
+                    rejectionReason: null,
+                    executionResult: `${res.status}: ${res.detail}`,
+                  });
+                })
+                .catch((err) => {
+                  const errMsg = err instanceof Error ? err.message : 'Execution failed';
+                  appendPipelineDiagnostic({
+                    stage: 'WINDOWS_EXECUTION',
+                    handId: primaryHandId,
+                    trackingConfidence: snap.trackingConfidence ?? 0,
+                    landmarkValidity: true,
+                    recognizedGesture: snap.activeGesture,
+                    gestureConfidence: snap.gestureConfidence ?? snap.confidence,
+                    fsmState: snap.state,
+                    actionRequested: desktopAction,
+                    decision: 'REJECTED',
+                    rejectionReason: errMsg,
+                    executionResult: 'FAILED',
+                  });
+                });
+            };
+
+            // A. Discrete edge-triggered actions (guaranteed never starved by continuous mouse_move)
+            if (isNewActivation) {
+              lastDispatchedActivationSeqRef.current = seq;
+              lastGestureDispatchMsRef.current = t0;
+              finalExecStatus = 'EXECUTED';
+
+              const triggerBrowserDomClick = (normX: number, normY: number, isDouble = false) => {
+                if (typeof window === 'undefined' || typeof document === 'undefined') return;
+                const vx = Math.round(normX * window.innerWidth);
+                const vy = Math.round(normY * window.innerHeight);
+                const hit = document.elementsFromPoint(vx, vy).find((el) => {
+                  const tag = el.tagName.toLowerCase();
+                  return (
+                    el instanceof HTMLElement &&
+                    (tag === 'button' ||
+                      tag === 'a' ||
+                      tag === 'input' ||
+                      tag === 'select' ||
+                      el.getAttribute('role') === 'button')
+                  );
+                }) as HTMLElement | undefined;
+                if (hit) {
+                  hit.click();
+                  if (isDouble) hit.click();
+                }
+              };
+
+              if (snap.mappedAction === 'left_click' && hostCursor) {
+                setLastGestureFeedback('Pinch -> Global Left Click');
+                executeNativeOrSidecar(
+                  'mouse.click',
+                  { x: hostCursor.x, y: hostCursor.y, monitorId: targetMonitorId },
+                  'Pinch -> Left Click'
+                );
+                if (!isTauriNativeAvailable() && dState?.driverMode !== 'win32_native') {
+                  triggerBrowserDomClick(hostCursor.x, hostCursor.y, false);
+                }
+              } else if (snap.mappedAction === 'right_click' && hostCursor) {
+                setLastGestureFeedback('Middle Pinch -> Global Right Click');
+                executeNativeOrSidecar(
+                  'mouse.right_click',
+                  { x: hostCursor.x, y: hostCursor.y, monitorId: targetMonitorId },
+                  'Middle Pinch -> Right Click'
+                );
+              } else if (snap.mappedAction === 'double_click' && hostCursor) {
+                setLastGestureFeedback('Double Pinch -> Global Double Click');
+                executeNativeOrSidecar(
+                  'mouse.double_click',
+                  { x: hostCursor.x, y: hostCursor.y, monitorId: targetMonitorId },
+                  'Double Pinch -> Double Click'
+                );
+                if (!isTauriNativeAvailable() && dState?.driverMode !== 'win32_native') {
+                  triggerBrowserDomClick(hostCursor.x, hostCursor.y, true);
+                }
+              } else if (snap.mappedAction === 'minimize_window') {
+                setLastGestureFeedback('Swipe Down -> Minimize Active Window');
+                if (focusedHwnd) {
+                  executeNativeOrSidecar(
+                    'window.minimize',
+                    { hwnd: focusedHwnd },
+                    'Minimize Window'
+                  );
+                } else {
+                  executeNativeOrSidecar(
+                    'keyboard.hotkey',
+                    { keys: ['Win', 'Down'] },
+                    'Win+Down Minimize'
+                  );
+                }
+              } else if (snap.mappedAction === 'maximize_window') {
+                setLastGestureFeedback('Swipe Up -> Maximize Active Window');
+                if (focusedHwnd) {
+                  executeNativeOrSidecar(
+                    'window.maximize',
+                    { hwnd: focusedHwnd },
+                    'Maximize Window'
+                  );
+                } else {
+                  executeNativeOrSidecar(
+                    'keyboard.hotkey',
+                    { keys: ['Win', 'Up'] },
+                    'Win+Up Maximize'
+                  );
+                }
+              } else if (snap.mappedAction === 'window_switch') {
+                if (isTauriNativeAvailable() && dState?.windows.length) {
+                  const idx = (lastWindowCycleIdxRef.current + 1) % dState.windows.length;
+                  lastWindowCycleIdxRef.current = idx;
+                  const nextWin = dState.windows[idx];
+                  if (nextWin) {
+                    setLastGestureFeedback(`Swipe Left -> Focus ${nextWin.title}`);
+                    executeNativeOrSidecar(
+                      'window.focus',
+                      { hwnd: nextWin.hwnd },
+                      `Focus ${nextWin.title}`
+                    );
+                  }
+                } else {
+                  setLastGestureFeedback('Swipe Left -> Canonical Window Switch');
+                  void ipcClient
+                    .routeCommand({
+                      modality: 'gesture',
+                      rawInput: 'SWIPE_LEFT',
+                      triggerSource: 'GESTURE',
+                      audioOrigin: 'unknown',
+                      params: {},
+                      confirmed: false,
+                      backgroundContext:
+                        typeof document !== 'undefined'
+                          ? document.hidden || minimizedToTrayRef.current
+                          : false,
+                    })
+                    .then((res) => {
+                      if (res.snapshot) setDesktopState(res.snapshot);
+                    })
+                    .catch(() => {
+                      executeNativeOrSidecar(
+                        'keyboard.hotkey',
+                        { keys: ['Alt', 'Tab'] },
+                        'Alt+Tab Window Switch'
+                      );
+                    });
+                }
+              } else if (snap.mappedAction === 'tab_nav' && t0 - lastTabSwitchMsRef.current >= 900) {
+                lastTabSwitchMsRef.current = t0;
+                executeNativeOrSidecar(
+                  'keyboard.hotkey',
+                  { keys: ['Ctrl', 'Tab'] },
+                  'Ctrl+Tab Switch Tab'
+                );
+                const currentIdx = PAGE_MANIFEST.findIndex((p) => p.id === activePageRef.current);
+                const nextPage = PAGE_MANIFEST[(currentIdx + 1) % PAGE_MANIFEST.length];
+                if (nextPage) {
+                  setLastGestureFeedback(`Gesture -> Switch Tab (${nextPage.label})`);
+                  setActivePage(nextPage.id);
+                }
               }
-              void runDesktopAction({
-                action: 'mouse.double_click',
-                params: { x: hostCursor.x, y: hostCursor.y },
-                source: 'gesture',
-              }).catch(() => undefined);
-            } else if (snap.mappedAction === 'scroll' && snap.scrollDelta) {
-              void runDesktopAction({
-                action: 'mouse.scroll',
-                params: { deltaX: snap.scrollDelta.dx, deltaY: snap.scrollDelta.dy },
-                source: 'gesture',
-              }).catch(() => undefined);
-            } else if (snap.mappedAction === 'zoom_resize' && snap.zoomDelta !== null && focusedHwnd) {
-              const targetWin = dState?.windows.find((w) => w.hwnd === focusedHwnd);
-              const factor = Math.max(0.8, Math.min(1.25, 1 + snap.zoomDelta * 1.5));
-              void runDesktopAction({
-                action: 'window.resize',
-                params: {
+            }
+
+            // B. Hold-to-drag (PINCH held >= dragHoldMs transitions to global mouse.down + move)
+            if (snap.activeGesture === 'PINCH' && snap.dragActive && hostCursor) {
+              if (heldMouseButtonRef.current !== 'left') {
+                heldMouseButtonRef.current = 'left';
+                finalExecStatus = 'EXECUTED';
+                executeNativeOrSidecar(
+                  'mouse.down',
+                  { x: hostCursor.x, y: hostCursor.y, button: 'left', monitorId: targetMonitorId },
+                  'Hold Pinch -> Drag Start'
+                );
+              } else if (t0 - lastMoveDispatchMsRef.current >= 33) {
+                lastMoveDispatchMsRef.current = t0;
+                finalExecStatus = 'EXECUTED';
+                executeNativeOrSidecar(
+                  'mouse.move',
+                  { x: hostCursor.x, y: hostCursor.y, monitorId: targetMonitorId },
+                  'Hold Pinch -> Drag Move'
+                );
+              }
+            }
+
+            // C. Continuous Air Mouse move (~45Hz coalesced, never queues stale lag backlog)
+            if (
+              snap.mappedAction === 'mouse_move' &&
+              hostCursor &&
+              t0 - lastMoveDispatchMsRef.current >= 22
+            ) {
+              lastMoveDispatchMsRef.current = t0;
+              finalExecStatus = 'EXECUTED';
+              setLastGestureFeedback(
+                `Air Mouse (${Math.round(hostCursor.x * 100)}%, ${Math.round(hostCursor.y * 100)}%)`
+              );
+              if (globalControlEnabled) {
+                const payload = {
+                  x: hostCursor.x,
+                  y: hostCursor.y,
+                  monitorId: targetMonitorId,
+                };
+                if (moveInFlightRef.current) {
+                  pendingMovePayloadRef.current = payload;
+                } else {
+                  const pumpMove = (nextPayload: { x: number; y: number; monitorId: string }) => {
+                    moveInFlightRef.current = true;
+                    void dispatchGlobalDesktopInput('mouse.move', nextPayload)
+                      .catch(() => undefined)
+                      .finally(() => {
+                        moveInFlightRef.current = false;
+                        const queued = pendingMovePayloadRef.current;
+                        if (queued) {
+                          pendingMovePayloadRef.current = null;
+                          pumpMove(queued);
+                        }
+                      });
+                  };
+                  pumpMove(payload);
+                }
+              }
+            }
+
+            // D. Continuous Two-Finger Scroll & Two-Hand Zoom
+            if (
+              snap.mappedAction === 'scroll' &&
+              snap.scrollDelta &&
+              (Math.abs(snap.scrollDelta.dy) >= 0.002 || Math.abs(snap.scrollDelta.dx) >= 0.002) &&
+              t0 - lastScrollDispatchMsRef.current >= 90
+            ) {
+              lastScrollDispatchMsRef.current = t0;
+              finalExecStatus = 'EXECUTED';
+              if (globalControlEnabled) {
+                void dispatchGlobalDesktopInput('mouse.scroll', {
+                  deltaX: snap.scrollDelta.dx,
+                  deltaY: snap.scrollDelta.dy,
+                }).catch(() => undefined);
+              }
+            } else if (
+              snap.mappedAction === 'zoom_resize' &&
+              snap.zoomDelta !== null &&
+              t0 - lastScrollDispatchMsRef.current >= 160
+            ) {
+              lastScrollDispatchMsRef.current = t0;
+              finalExecStatus = 'EXECUTED';
+              if (globalControlEnabled && focusedHwnd) {
+                const targetWin = dState?.windows.find((w) => w.hwnd === focusedHwnd);
+                const factor = Math.max(0.8, Math.min(1.25, 1 + snap.zoomDelta * 1.5));
+                void dispatchGlobalDesktopInput('window.resize', {
                   hwnd: focusedHwnd,
                   width: Math.round((targetWin?.width ?? 1200) * factor),
                   height: Math.round((targetWin?.height ?? 800) * factor),
-                },
-                source: 'gesture',
-              }).catch(() => undefined);
-            } else if (snap.mappedAction === 'minimize_window' && snap.state === 'ACTIVATED' && focusedHwnd) {
-              setLastGestureFeedback(`Gesture -> Minimize Window`);
-              void runDesktopAction({
-                action: 'window.minimize',
-                params: { hwnd: focusedHwnd },
-                source: 'gesture',
-              }).catch(() => undefined);
-            } else if (snap.mappedAction === 'maximize_window' && snap.state === 'ACTIVATED' && focusedHwnd) {
-              setLastGestureFeedback(`Gesture -> Maximize Window`);
-              void runDesktopAction({
-                action: 'window.maximize',
-                params: { hwnd: focusedHwnd },
-                source: 'gesture',
-              }).catch(() => undefined);
-            } else if (snap.mappedAction === 'window_switch' && snap.state === 'ACTIVATED' && dState?.windows.length) {
-              const idx = (lastWindowCycleIdxRef.current + 1) % dState.windows.length;
-              lastWindowCycleIdxRef.current = idx;
-              const nextWin = dState.windows[idx];
-              if (nextWin) {
-                setLastGestureFeedback(`Gesture -> Focus ${nextWin.title}`);
-                void runDesktopAction({
-                  action: 'window.focus',
-                  params: { hwnd: nextWin.hwnd },
-                  source: 'gesture',
                 }).catch(() => undefined);
-              }
-            } else if (snap.mappedAction === 'tab_nav' && snap.state === 'ACTIVATED' && t0 - lastTabSwitchMsRef.current >= 900) {
-              lastTabSwitchMsRef.current = t0;
-              const currentIdx = PAGE_MANIFEST.findIndex((p) => p.id === activePageRef.current);
-              const nextPage = PAGE_MANIFEST[(currentIdx + 1) % PAGE_MANIFEST.length];
-              if (nextPage) {
-                setLastGestureFeedback(`Gesture -> Switch Tab (${nextPage.label})`);
-                setActivePage(nextPage.id);
               }
             }
           }
+
+          setGestureSnapshot({
+            ...snap,
+            cursor: visualCursor ?? snap.cursor,
+            actionExecutionStatus: finalExecStatus,
+          });
 
           setCameraInferenceMs(Number(dt.toFixed(1)));
           frameCount += 1;
@@ -2185,9 +2720,23 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
             lastFpsStamp = t0;
           }
         }
-        cameraRafRef.current = requestAnimationFrame(loop);
       };
-      cameraRafRef.current = requestAnimationFrame(loop);
+
+      const rafLoop = () => {
+        if (!cameraStreamRef.current) return;
+        processOneFrame();
+        cameraRafRef.current = requestAnimationFrame(rafLoop);
+      };
+      cameraRafRef.current = requestAnimationFrame(rafLoop);
+      if (backgroundTickerRef.current !== null) {
+        clearInterval(backgroundTickerRef.current);
+      }
+      // Keep gesture recognition alive across hidden tabs / background tray (~30fps fallback)
+      backgroundTickerRef.current = window.setInterval(() => {
+        if (typeof document !== 'undefined' && (document.hidden || minimizedToTrayRef.current)) {
+          processOneFrame();
+        }
+      }, 33);
     } catch (err) {
       if (cameraStreamRef.current) {
         for (const t of cameraStreamRef.current.getTracks()) t.stop();
@@ -2209,7 +2758,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setCameraInitializing(false);
     }
-  }, [refreshCameraDevices, runDesktopAction, selectedCameraId, startCameraSession]);
+  }, [appendPipelineDiagnostic, refreshCameraDevices, selectedCameraId, startCameraSession]);
 
   return (
     <JarvisContext.Provider
@@ -2230,6 +2779,7 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         approvals,
         gestureControlArmed,
         setGestureControlArmed,
+        resumeGestureClutch,
         voiceConfig,
         voiceCapabilities,
         voiceRms,
@@ -2251,6 +2801,9 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         cameraFps,
         cameraInferenceMs,
         lastGestureFeedback,
+        pipelineDiagnostics,
+        clearPipelineDiagnostics,
+        rotateIpcKey,
         airCursorPos,
         workspaceZoom,
         setWorkspaceZoom,
@@ -2366,6 +2919,13 @@ export function JarvisProvider({ children }: { children: React.ReactNode }) {
         runSecurityAudit,
         createSystemBackup,
         refreshReleaseReadiness,
+        globalControls,
+        activeWindowContext,
+        backgroundServices,
+        updateGlobalControls,
+        routeGlobalCommand,
+        shutdownJarvisHost,
+        refreshActiveWindowContext,
       }}
     >
       {/* Persistent offscreen video decoder keeps MediaPipe tracking & gestures live across all navigation tabs */}

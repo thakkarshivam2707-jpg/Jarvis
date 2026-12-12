@@ -1,4 +1,9 @@
-import { HandLandmark, HandOrientation } from '../../packages/shared-contracts/src/index';
+import {
+  HandLandmark,
+  HandOrientation,
+  VisionCalibrationProfile,
+  normalizeIpcNumber,
+} from '../../packages/shared-contracts/src/index';
 
 export const HAND_CONNECTIONS: ReadonlyArray<readonly [number, number]> = [
   [0, 1], [1, 2], [2, 3], [3, 4],       // Thumb
@@ -14,6 +19,52 @@ function dist2d(a: HandLandmark, b: HandLandmark): number {
 
 function clamp01(val: number): number {
   return Math.max(0, Math.min(1, val));
+}
+
+export function validateAndNormalizeLandmarks(raw: HandLandmark[]): HandLandmark[] {
+  if (!Array.isArray(raw) || raw.length !== 21) {
+    throw new Error(`Expected 21 hand landmarks, received ${Array.isArray(raw) ? raw.length : 0}`);
+  }
+  return raw.map((pt, idx) => {
+    if (
+      !pt ||
+      !Number.isFinite(pt.x) ||
+      !Number.isFinite(pt.y) ||
+      !Number.isFinite(pt.z ?? 0)
+    ) {
+      throw new Error(`Landmark ${idx} contains non-finite coordinates.`);
+    }
+    return {
+      x: normalizeIpcNumber(pt.x),
+      y: normalizeIpcNumber(pt.y),
+      z: normalizeIpcNumber(pt.z ?? 0),
+    };
+  });
+}
+
+/**
+ * Maps raw camera-normalized cursor coordinates (0..1) through mirror transform,
+ * ROI padding crop, pointer sensitivity gain, and safe [0..1] desktop bounds.
+ */
+export function mapCameraToDesktopNormalized(
+  rawX: number,
+  rawY: number,
+  calibration: Pick<VisionCalibrationProfile, 'mirrored' | 'roiPadding' | 'pointerSensitivity'>
+): { x: number; y: number } {
+  const mx = calibration.mirrored ? 1 - rawX : rawX;
+  const pad = Math.min(0.24, Math.max(0, calibration.roiPadding ?? 0));
+  const activeSpan = Math.max(0.1, 1 - 2 * pad);
+  const rx = (mx - pad) / activeSpan;
+  const ry = (rawY - pad) / activeSpan;
+
+  const sensitivity = Math.min(3.0, Math.max(0.4, calibration.pointerSensitivity ?? 1.25));
+  const sx = 0.5 + (rx - 0.5) * sensitivity;
+  const sy = 0.5 + (ry - 0.5) * sensitivity;
+
+  return {
+    x: Number(clamp01(sx).toFixed(4)),
+    y: Number(clamp01(sy).toFixed(4)),
+  };
 }
 
 export function computeHandOrientation(landmarks: HandLandmark[]): HandOrientation {

@@ -120,3 +120,17 @@ For **every individual command**, the system MUST:
 | **Reliability** | Sidecar crash auto-recovers without losing UI state; Emergency Stop halts all executors in < 100 ms. |
 | **Security** | Local IPC authenticated per session; secrets stored in Windows Credential Manager / DPAPI; SQLCipher at rest. |
 | **Maintainability** | Strict TypeScript, typed Python (mypy/pydantic), Rust clippy clean, automated phase gate tests. |
+
+---
+
+## 6. Global System-Wide Voice & Gesture Control (Cross-Application OS Operation)
+
+JARVIS operates globally across Windows 10/11 regardless of which browser tab, desktop application, monitor, or virtual desktop currently has focus, or whether the JARVIS Command Center is minimized to the System Tray:
+
+- **Persistent Background Gesture Service:** Webcam tracking and the 7-state gesture FSM remain active independently of React window focus and drive the OS cursor (`SendInput` with `MOUSEEVENTF_VIRTUALDESK`), clicks, hold-to-drag, scroll, `Alt+Tab` window switching, and virtual desktop switches across all connected monitors while preserving saved calibration.
+- **Persistent Background Voice Service:** Microphone capture, local wake-word spotting, 14-language STT/detection, TTS barge-in, Push-to-Talk fallback, and Bluetooth headset hot-swap auto-recovery continue operating in the background across tab and application switches.
+- **Canonical Shared Command Router:** Voice, Gesture, and Text commands resolve through one unified intent, active-context, permission, and Win32 execution pipeline (`server/commandRouter.ts` and `services/agent-core/jarvis_core/router.py`).
+- **Active Foreground Window & Application Context:** Queries real foreground `hwnd`, executable `processName`, window title, monitor ID, virtual desktop ID, elevation (UIPI) state, lock-screen state, and contextual actions (e.g., `select current column` in Excel → `Ctrl+Space`; `open a new tab` in Browser/Terminal/Explorer → `Ctrl+T`; `open integrated terminal` in VS Code → ``Ctrl+` ``). Never runs continuous screenshot capture.
+- **Eight Independent Global Control Switches:** Operators can independently toggle `Global Voice Control`, `Global Gesture Control`, `Wake Word Detection`, `Push-to-Talk`, `Background Operation`, `Active Microphone`, `Active Camera`, and `Global Emergency Stop` in Settings without locking out unrelated modalities.
+- **Background Tray vs Full Shutdown Lifecycle:** Minimizing to tray hides the dashboard while keeping background voice/gesture services alive (if `Background Operation` is enabled). Full exit/shutdown stops camera and microphone hardware, releases any held inputs/keys, revokes active remote sessions, cancels pending terminal/workflow jobs, persists calibration/settings, and terminates the sidecar cleanly.
+

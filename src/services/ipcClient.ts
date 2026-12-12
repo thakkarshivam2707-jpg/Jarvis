@@ -1,4 +1,5 @@
 import {
+  ActiveWindowContext,
   AiChatMessage,
   AiPlan,
   AiPromptRequest,
@@ -6,6 +7,8 @@ import {
   AllowedAppInput,
   ApprovalRequest,
   AuditLogEntry,
+  AudioOrigin,
+  BackgroundServiceSnapshot,
   CameraLifecycleRequest,
   CompanionAudioRoute,
   CompanionAudioRouteInput,
@@ -17,6 +20,7 @@ import {
   GestureEvaluationSnapshot,
   GestureProfile,
   GestureProfileInput,
+  GlobalControlSettings,
   HandLandmark,
   MemoryCategory,
   MemoryItem,
@@ -47,10 +51,13 @@ import {
   TerminalProposalInput,
   TerminalRunnerCapability,
   ToolDefinition,
+  UnifiedCommandRequest,
+  UnifiedCommandResult,
   VisionCalibrationProfile,
   VoiceCapabilityMatrix,
   VoiceConfig,
   VoiceDetectResult,
+  VoiceDeviceEvent,
   VoiceMicStartRequest,
   VoiceProbePayload,
   VoiceTranscribeResponse,
@@ -135,6 +142,12 @@ class JarvisIpcClient {
     });
   }
 
+  public rotateIpcKey(): Promise<{ keyId: string; rotatedAt: string; authenticated: boolean }> {
+    return this.authedFetch('/api/system/rotate-ipc-key', {
+      method: 'POST',
+    });
+  }
+
   public getSettings(): Promise<SettingsMap> {
     return this.authedFetch<SettingsMap>('/api/settings');
   }
@@ -188,11 +201,19 @@ class JarvisIpcClient {
 
   public updateVisionCalibration(
     calibration: VisionCalibrationProfile,
-    landmarks?: HandLandmark[]
+    landmarksOrFrames?: HandLandmark[] | HandLandmark[][],
+    confidences?: number[]
   ): Promise<VisionCalibrationProfile> {
+    const isMultiFrame =
+      Array.isArray(landmarksOrFrames) &&
+      landmarksOrFrames.length > 0 &&
+      Array.isArray(landmarksOrFrames[0]);
+    const bodyPayload = isMultiFrame
+      ? { calibration, frames: landmarksOrFrames as HandLandmark[][], confidences }
+      : { calibration, landmarks: landmarksOrFrames as HandLandmark[] | undefined };
     return this.authedFetch<VisionCalibrationProfile>('/api/vision/calibration', {
       method: 'PUT',
-      body: JSON.stringify({ calibration, landmarks }),
+      body: JSON.stringify(bodyPayload),
     });
   }
 
@@ -868,6 +889,80 @@ class JarvisIpcClient {
 
   public getReleaseReadiness(): Promise<ReleaseReadinessChecklist> {
     return this.authedFetch<ReleaseReadinessChecklist>('/api/release/readiness');
+  }
+
+  public getGlobalControls(): Promise<GlobalControlSettings> {
+    return this.authedFetch<GlobalControlSettings>('/api/system/global-controls');
+  }
+
+  public updateGlobalControls(
+    input: Partial<GlobalControlSettings>
+  ): Promise<GlobalControlSettings> {
+    return this.authedFetch<GlobalControlSettings>('/api/system/global-controls', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  }
+
+  public getBackgroundServices(): Promise<BackgroundServiceSnapshot> {
+    return this.authedFetch<BackgroundServiceSnapshot>('/api/system/background-services');
+  }
+
+  public setLifecyclePhase(
+    phase: 'FOREGROUND' | 'BACKGROUND_TRAY'
+  ): Promise<BackgroundServiceSnapshot> {
+    return this.authedFetch<BackgroundServiceSnapshot>('/api/system/lifecycle', {
+      method: 'POST',
+      body: JSON.stringify({ phase }),
+    });
+  }
+
+  public shutdownHost(reason?: string): Promise<{
+    shutdown: boolean;
+    lifecyclePhase: string;
+    cameraActive: boolean;
+    micActive: boolean;
+    inputsReleased: boolean;
+    revokedRemoteSessions: number;
+    cancelledTerminalJobs: number;
+    cancelledWorkflowRuns: number;
+    calibrationSaved: boolean;
+  }> {
+    return this.authedFetch('/api/system/shutdown', {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+  }
+
+  public getActiveWindowContext(): Promise<ActiveWindowContext> {
+    return this.authedFetch<ActiveWindowContext>('/api/desktop/active-context');
+  }
+
+  public routeCommand(input: UnifiedCommandRequest): Promise<UnifiedCommandResult> {
+    return this.authedFetch<UnifiedCommandResult>('/api/command/route', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  public reportVoiceDeviceEvent(evt: VoiceDeviceEvent): Promise<BackgroundServiceSnapshot> {
+    return this.authedFetch<BackgroundServiceSnapshot>('/api/voice/device-event', {
+      method: 'POST',
+      body: JSON.stringify(evt),
+    });
+  }
+
+  public respondToVoiceCommandWithOrigin(input: {
+    text: string;
+    mode?: 'WAKE_WORD' | 'PUSH_TO_TALK';
+    speakAudio?: boolean;
+    audioOrigin?: AudioOrigin;
+    backgroundContext?: boolean;
+  }): Promise<VoiceTurnResponse> {
+    return this.authedFetch<VoiceTurnResponse>('/api/voice/respond', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
   }
 }
 

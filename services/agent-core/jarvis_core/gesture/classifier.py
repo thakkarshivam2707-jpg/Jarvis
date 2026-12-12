@@ -22,7 +22,7 @@ class ClassificationResult:
 class OneEuroFilter2D:
     """Adaptive low-pass filter eliminating cursor jitter at low speeds while keeping high-speed responsiveness."""
 
-    def __init__(self, min_cutoff: float = 1.2, beta: float = 0.25) -> None:
+    def __init__(self, min_cutoff: float = 1.35, beta: float = 0.25) -> None:
         self.min_cutoff = min_cutoff
         self.beta = beta
         self._prev_x: float | None = None
@@ -63,6 +63,13 @@ class OneEuroFilter2D:
         fx = a * x + (1.0 - a) * self._prev_x
         fy = a * y + (1.0 - a) * self._prev_y
 
+        # Anti-jump clamp prevents single-frame MediaPipe teleportation glitches
+        max_step = max(0.06, min(0.35, speed * dt * 1.45))
+        if math.hypot(fx - self._prev_x, fy - self._prev_y) > 0.35:
+            scale = max_step / max(1e-6, math.hypot(fx - self._prev_x, fy - self._prev_y))
+            fx = self._prev_x + (fx - self._prev_x) * scale
+            fy = self._prev_y + (fy - self._prev_y) * scale
+
         self._prev_x, self._prev_y = fx, fy
         self._prev_dx, self._prev_dy = edx, edy
         self._last_t = timestamp_ms
@@ -85,6 +92,8 @@ def classify_static_gesture(
 
     pinch_dist = _dist2d(landmarks[4], landmarks[8])
     pinch_ratio = pinch_dist / max(1e-4, palm_span)
+    middle_pinch_dist = _dist2d(landmarks[4], landmarks[12])
+    middle_pinch_ratio = middle_pinch_dist / max(1e-4, palm_span)
     cursor_xy = (round(landmarks[8].x, 4), round(landmarks[8].y, 4))
 
     # 1. Custom gesture template matching (5-finger extension vector L1 similarity)
@@ -115,14 +124,34 @@ def classify_static_gesture(
                 cursor_xy=cursor_xy,
             )
 
-    # 2. Pinch (Thumb tip close to Index tip while middle/ring/pinky not tightly fisted)
-    if pinch_ratio <= pinch_threshold_ratio:
-        conf = min(0.99, max(0.65, 1.0 - (pinch_ratio / max(0.05, pinch_threshold_ratio)) * 0.28))
+    # 2. Index Pinch (Thumb tip close to Index tip)
+    if pinch_ratio <= pinch_threshold_ratio and (
+        pinch_ratio <= middle_pinch_ratio or middle_pinch_ratio > pinch_threshold_ratio * 1.15
+    ):
+        conf = min(0.99, max(0.68, 1.0 - (pinch_ratio / max(0.05, pinch_threshold_ratio)) * 0.28))
         return ClassificationResult(
             gesture_key="PINCH",
             confidence=round(conf, 3),
             gesture_type="STATIC",
             pinch_ratio=round(pinch_ratio, 3),
+            cursor_xy=cursor_xy,
+        )
+
+    # 2b. Middle Pinch (Thumb tip meets lifted Middle tip while Index remains extended) -> Right Click
+    middle_from_mcp = _dist2d(landmarks[12], landmarks[9]) / max(1e-4, palm_span)
+    thumb_from_wrist = _dist2d(landmarks[4], landmarks[0]) / max(1e-4, palm_span)
+    if (
+        middle_pinch_ratio <= pinch_threshold_ratio * 1.05
+        and middle_from_mcp >= 0.42
+        and thumb_from_wrist >= 0.95
+        and ext["index"] >= 0.55
+    ):
+        conf = min(0.98, max(0.68, 1.0 - (middle_pinch_ratio / max(0.05, pinch_threshold_ratio * 1.05)) * 0.26))
+        return ClassificationResult(
+            gesture_key="MIDDLE_PINCH",
+            confidence=round(conf, 3),
+            gesture_type="STATIC",
+            pinch_ratio=round(middle_pinch_ratio, 3),
             cursor_xy=cursor_xy,
         )
 
@@ -156,7 +185,7 @@ def classify_static_gesture(
         )
 
     # 5. Two-Finger Move (Index + Middle extended, Ring + Pinky curled)
-    if ext["index"] >= 0.68 and ext["middle"] >= 0.68 and ext["ring"] <= 0.35 and ext["pinky"] <= 0.35:
+    if ext["index"] >= 0.56 and ext["middle"] >= 0.56 and ext["ring"] <= 0.52 and ext["pinky"] <= 0.54:
         conf = (ext["index"] + ext["middle"] + (1.0 - ext["ring"]) + (1.0 - ext["pinky"])) / 4.0
         return ClassificationResult(
             gesture_key="TWO_FINGER_MOVE",
@@ -166,12 +195,18 @@ def classify_static_gesture(
             cursor_xy=cursor_xy,
         )
 
-    # 6. Index Point (Index extended, Middle/Ring/Pinky curled)
-    if ext["index"] >= 0.70 and ext["middle"] <= 0.35 and ext["ring"] <= 0.35 and ext["pinky"] <= 0.35:
-        conf = (ext["index"] + (1.0 - ext["middle"]) + (1.0 - ext["ring"])) / 3.0
+    # 6. Index Point (Index extended, Middle/Ring/Pinky curled with clear separation)
+    if (
+        ext["index"] >= 0.56
+        and ext["middle"] <= 0.56
+        and ext["ring"] <= 0.56
+        and ext["pinky"] <= 0.60
+        and (ext["index"] - max(ext["middle"], ext["ring"])) >= 0.14
+    ):
+        conf = (ext["index"] + (1.0 - ext["middle"] * 0.8) + (1.0 - ext["ring"] * 0.8)) / 3.0
         return ClassificationResult(
             gesture_key="INDEX_POINT",
-            confidence=round(min(0.98, conf), 3),
+            confidence=round(min(0.98, max(0.74, conf)), 3),
             gesture_type="STATIC",
             pinch_ratio=round(pinch_ratio, 3),
             cursor_xy=cursor_xy,
@@ -258,31 +293,36 @@ class DynamicGestureTracker:
             dist = _dist2d(hands[0][0], hands[1][0])
             if self._last_two_hand_dist is not None:
                 delta = dist - self._last_two_hand_dist
-                if abs(delta) >= 0.018:
+                if abs(delta) >= 0.008:
                     zoom_delta = round(delta, 4)
                     dynamic_gesture = "TWO_HAND_ZOOM"
-                    dynamic_conf = min(0.95, 0.72 + abs(delta) * 3.5)
+                    dynamic_conf = min(0.95, 0.74 + abs(delta) * 4.5)
             self._last_two_hand_dist = dist
         else:
             self._last_two_hand_dist = None
 
-        # Swipe velocity detection on wrist over short window (150ms..380ms)
+        # Suppress accidental swipes during explicit pointer, pinch, or two-hand gestures
+        suppress_swipe = static_primary.gesture_key in ("TWO_FINGER_MOVE", "PINCH", "MIDDLE_PINCH") or len(hands) == 2
+
         wrist = primary[0]
-        self._wrist_history.append((timestamp_ms, wrist.x, wrist.y))
-        if len(self._wrist_history) >= 3 and (timestamp_ms - self._last_swipe_ms) > 450.0:
-            t0, x0, y0 = self._wrist_history[0]
-            dt_sec = (timestamp_ms - t0) / 1000.0
-            if 0.08 <= dt_sec <= 0.45:
-                vx = (wrist.x - x0) / dt_sec
-                vy = (wrist.y - y0) / dt_sec
-                speed = math.hypot(vx, vy)
-                if speed >= 0.85:
-                    self._last_swipe_ms = timestamp_ms
-                    if abs(vx) >= abs(vy):
-                        dynamic_gesture = "SWIPE_RIGHT" if vx > 0 else "SWIPE_LEFT"
-                    else:
-                        dynamic_gesture = "SWIPE_DOWN" if vy > 0 else "SWIPE_UP"
-                    dynamic_conf = round(min(0.96, 0.68 + (speed - 0.85) * 0.25), 3)
+        if suppress_swipe:
+            self._wrist_history.clear()
+        else:
+            self._wrist_history.append((timestamp_ms, wrist.x, wrist.y))
+            if len(self._wrist_history) >= 3 and (timestamp_ms - self._last_swipe_ms) > 450.0:
+                t0, x0, y0 = self._wrist_history[0]
+                dt_sec = (timestamp_ms - t0) / 1000.0
+                if 0.08 <= dt_sec <= 0.45:
+                    vx = (wrist.x - x0) / dt_sec
+                    vy = (wrist.y - y0) / dt_sec
+                    speed = math.hypot(vx, vy)
+                    if speed >= 0.95:
+                        self._last_swipe_ms = timestamp_ms
+                        if abs(vx) >= abs(vy):
+                            dynamic_gesture = "SWIPE_RIGHT" if vx > 0 else "SWIPE_LEFT"
+                        else:
+                            dynamic_gesture = "SWIPE_DOWN" if vy > 0 else "SWIPE_UP"
+                        dynamic_conf = round(min(0.96, 0.68 + (speed - 0.85) * 0.25), 3)
 
         return {
             "dynamicGesture": dynamic_gesture,

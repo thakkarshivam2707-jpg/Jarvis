@@ -55,6 +55,10 @@ export function DashboardPage() {
     speakText,
     interruptSpeech,
     submitAiCommand,
+    activeWindowContext,
+    backgroundServices,
+    globalControls,
+    refreshActiveWindowContext,
   } = useJarvis();
 
   const [sampleTranscript, setSampleTranscript] = useState<string>(
@@ -252,6 +256,43 @@ export function DashboardPage() {
             </div>
             <div className="text-xs text-slate-400">
               Python Sidecar {status?.sidecar.pythonVersion ? `v${status.sidecar.pythonVersion}` : 'pending'} authenticated via SHA-256 HMAC.
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 border-t border-white/8 mt-5 pt-4 text-sm">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span>Active Foreground Window Context</span>
+              <button
+                type="button"
+                onClick={() => void refreshActiveWindowContext()}
+                className="text-cyan-300 hover:text-cyan-200 font-medium whitespace-nowrap"
+              >
+                Poll Context
+              </button>
+            </div>
+            <div className="font-medium text-slate-100 truncate">
+              {activeWindowContext
+                ? `${activeWindowContext.processName} — ${activeWindowContext.title}`
+                : 'Awaiting foreground window telemetry'}
+            </div>
+            <div className="text-xs text-slate-400 font-mono tabular-nums">
+              {activeWindowContext
+                ? `Category: ${activeWindowContext.appCategory} · Monitor: ${activeWindowContext.monitorId} · Desktop: ${activeWindowContext.virtualDesktopId}${activeWindowContext.isElevated ? ' · Elevated (UIPI)' : ''}${activeWindowContext.isLockScreen ? ' · LOCK SCREEN (Cut Off)' : ''}`
+                : 'Contextual hotkeys & UIPI status active'}
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <div className="text-xs text-slate-400">Global Background Services &amp; Router</div>
+            <div className="font-medium text-slate-100 font-mono tabular-nums">
+              {backgroundServices
+                ? `${backgroundServices.lifecyclePhase} · Voice ${backgroundServices.voiceService.recoveryStatus} · Routed ${backgroundServices.router.totalRouted} cmds`
+                : `Voice ${globalControls.globalVoiceControl ? 'On' : 'Off'} · Gesture ${globalControls.globalGestureControl ? 'On' : 'Off'}`}
+            </div>
+            <div className="text-xs text-slate-400 font-mono tabular-nums">
+              Voice: {globalControls.globalVoiceControl ? 'Enabled' : 'Off'} · Gesture: {globalControls.globalGestureControl ? 'Enabled' : 'Off'} · Tray BG: {globalControls.backgroundOperation ? 'Active' : 'Paused'}
             </div>
           </div>
         </div>
